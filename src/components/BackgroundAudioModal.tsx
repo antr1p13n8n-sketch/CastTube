@@ -666,10 +666,10 @@ export const BackgroundAudioModal: React.FC<BackgroundAudioModalProps> = ({
                           <ShieldCheck className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
                           <div className="text-xs">
                             <div className="font-bold text-slate-900 dark:text-white">
-                              Jaga Sesi Tetap Bangun (Wake Lock)
+                              Mesin Anti-Suspend &amp; Penjaga Tab Aktif
                             </div>
                             <div className="text-slate-500 dark:text-slate-400 mt-0.5">
-                              Otomatis aktif mencegah HP masuk mode tidur saat pemutar audio berjalan.
+                              Menggabungkan Web Locks, Web Audio Heartbeat, Web Worker, Wake Lock, serta konfirmasi pelindung jika jendela utama hendak ditutup saat audio menyala. Menutup popup selalu menjaga audio tetap aktif.
                             </div>
                           </div>
                         </div>

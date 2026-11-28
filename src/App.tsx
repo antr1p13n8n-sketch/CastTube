@@ -99,6 +99,7 @@ import {
   resetPlaybackClock,
   setPlaybackClock,
 } from './utils/playbackClock';
+import { audioKeepAlive } from './utils/audioKeepAlive';
 import { Header } from './components/Header';
 import { OfflineBanner } from './components/OfflineBanner';
 import { VideoCard } from './components/VideoCard';
@@ -935,8 +936,14 @@ export default function App() {
         clearInterval(interval);
       }
     }, 1000);
+    const unsubWorkerBeat = audioKeepAlive.subscribeHeartbeat(() => {
+      void updateTimerAndFade();
+    });
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      unsubWorkerBeat();
+    };
   }, [sleepTimerExpiresAt, sleepTimerTotalMs, sleepTimerMinutes, smartSleepFade]);
 
   const handleSetSleepTimer = useCallback((minutes: number | null) => {
@@ -2511,11 +2518,12 @@ export default function App() {
     floatingMiniPlayerRef.current.primeOsPip();
   };
 
-  // Background audio & Media Session API (keeps audio playing when minimized or screen-locked)
+  // Background audio & Media Session API (keeps audio playing when minimized, popup closed, or screen-locked)
   useBackgroundAudio({
     currentVideo,
     isPlaying,
     playbackRate,
+    closeGuardEnabled: bgAudioSettings.enabled,
     onPlay: () => {
       const curVid = currentVideoRef.current;
       const knownStatus = curVid ? audioStatusMapRef.current[curVid.id] : undefined;
@@ -2563,8 +2571,10 @@ export default function App() {
     onVisibilityVisible: () => {
       if (autoSwitchedToAudioRef.current) {
         autoSwitchedToAudioRef.current = false;
-        playerModeRef.current = 'video';
-        setPlayerMode('video');
+        if (!floatingMiniPlayerRef.current.isOpen && !useNativeAudioRef.current) {
+          playerModeRef.current = 'video';
+          setPlayerMode('video');
+        }
       }
     },
   });
@@ -2574,7 +2584,7 @@ export default function App() {
       if (useNativeAudio || !currentVideoIdRef.current) return;
       const vid = currentVideoIdRef.current;
       setPlaybackClock(vid, cur, dur);
-      if (Math.abs(cur - lastSavedProgressTimeRef.current) >= 10) {
+      if (Math.abs(cur - lastSavedProgressTimeRef.current) >= 2.5) {
         lastSavedProgressTimeRef.current = cur;
         persistProgress(vid, cur, dur);
       }
@@ -2617,7 +2627,7 @@ export default function App() {
       const vid = currentVideoIdRef.current;
       if (!vid) return;
       setPlaybackClock(vid, cur, dur);
-      if (Math.abs(cur - lastSavedProgressTimeRef.current) >= 10) {
+      if (Math.abs(cur - lastSavedProgressTimeRef.current) >= 2.5) {
         lastSavedProgressTimeRef.current = cur;
         persistProgress(vid, cur, dur);
       }
@@ -2637,6 +2647,14 @@ export default function App() {
       const vidId = currentVideoIdRef.current;
       if (!vidId) return;
       setAudioStatusMap((prev) => ({ ...prev, [vidId]: reason }));
+      if (isPlayingRef.current) {
+        const snap = getPlaybackClockSnapshot();
+        const resumeSec =
+          snap.videoId === vidId && snap.currentTime > 0
+            ? snap.currentTime
+            : playbackProgressMapRef.current[vidId]?.currentTime || 0;
+        youTubePlayerRef.current?.playNow(vidId, resumeSec);
+      }
     },
     []
   );
@@ -2900,7 +2918,11 @@ export default function App() {
     const wasPlaying = isPlayingRef.current;
     const vid = currentVideoRef.current;
     const snap = getPlaybackClockSnapshot();
-    nativeAudioRef.current?.unlock();
+    // Only touch native <audio> when native audio is active/checking so closing popup never
+    // steals hardware audio focus from an actively playing YouTube iframe on iOS/Android.
+    if (useNativeAudioRef.current || !vid || audioStatusMapRef.current[vid.id] === 'checking') {
+      nativeAudioRef.current?.unlock();
+    }
     floatingMiniPlayerRef.current.closePopup();
 
     if (!wasPlaying || !vid) return;
@@ -2913,20 +2935,23 @@ export default function App() {
       playerModeRef.current === 'video' &&
       (activeTab !== 'player' || isTouchOrMobile)
     ) {
-      if (snap.videoId === vid.id && snap.currentTime > 0) {
+      const willSwitchToNative = audioStatusMapRef.current[vid.id] === 'available';
+      if (willSwitchToNative && snap.videoId === vid.id && snap.currentTime > 0) {
         setSeekCommand(snap.currentTime);
       }
       autoSwitchedToAudioRef.current = false;
       playerModeRef.current = 'audio';
       setPlayerMode('audio');
-      setIsPlaying(true);
-      showBgAudioNotice('Popup ditutup — audio tetap diputar di pemutar mini & latar.');
     }
+    setIsPlaying(true);
+    showBgAudioNotice('Popup ditutup — audio tetap berjalan di pemutar mini & latar.');
   }, [activeTab, showBgAudioNotice]);
   handleCloseFloatingPopupRef.current = handleCloseFloatingPopup;
 
   const handleExpandInAppPopup = useCallback(() => {
-    nativeAudioRef.current?.unlock();
+    if (useNativeAudioRef.current) {
+      nativeAudioRef.current?.unlock();
+    }
     setActiveTab('player');
     floatingMiniPlayerRef.current.closePopup();
   }, []);

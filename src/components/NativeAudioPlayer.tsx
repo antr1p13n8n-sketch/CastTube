@@ -3,6 +3,7 @@ import { Video } from '../types';
 import { buildExtractorHeaders } from '../utils/extractorConfig';
 import { parseJsonSafely } from '../utils/safeJson';
 import { getPlaybackClockSnapshot } from '../utils/playbackClock';
+import { audioKeepAlive } from '../utils/audioKeepAlive';
 
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -64,6 +65,8 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     const isSwitchingSrcRef = useRef(false);
     const appliedInitialSeekForIdRef = useRef<string | null>(null);
     const latestPosRef = useRef<number>(initialSeekSeconds || 0);
+    const consecutiveErrorsRef = useRef<number>(0);
+    const lastHealthyPlaybackAtRef = useRef<number>(0);
 
     const activeRef = useRef(active);
     activeRef.current = active;
@@ -105,6 +108,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
 
     useImperativeHandle(ref, () => ({
       unlock() {
+        audioKeepAlive.unlockFromGesture();
         const audio = audioRef.current;
         try {
           const AudioCtx =
@@ -246,13 +250,15 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
             data?.available &&
             typeof navigator !== 'undefined' &&
             navigator.onLine &&
-            retryAttemptRef.current < 2
+            consecutiveErrorsRef.current < 6
           ) {
+            consecutiveErrorsRef.current += 1;
+            const backoffMs = Math.min(4000, 600 * consecutiveErrorsRef.current);
             if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
             appliedInitialSeekForIdRef.current = null;
             retryTimerRef.current = setTimeout(() => {
               setRetryAttempt((prev) => prev + 1);
-            }, 700);
+            }, backoffMs);
             return;
           }
           const nextStatus =
@@ -291,6 +297,8 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     // Reset track-specific state when video changes
     useEffect(() => {
       setRetryAttempt(0);
+      consecutiveErrorsRef.current = 0;
+      lastHealthyPlaybackAtRef.current = 0;
       appliedInitialSeekForIdRef.current = null;
       latestPosRef.current = initialSeekSeconds || 0;
       clearStallWatchdog();
@@ -407,22 +415,28 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       onSeekHandledRef.current();
     }, [seekCommand, active]);
 
-    // Recover automatically if device reconnects to WiFi / 4G while minimized
+    // Recover automatically if device reconnects to WiFi / 4G or wakes from deep sleep while playing
     useEffect(() => {
-      const handleOnline = () => {
+      const tryRecoverNetworkDrop = () => {
         const audio = audioRef.current;
         if (
           audio &&
           activeRef.current &&
           isPlayingRef.current &&
           audio.paused &&
-          !audio.ended
+          !audio.ended &&
+          !isSwitchingSrcRef.current
         ) {
-          setRetryAttempt((prev) => (prev < 2 ? prev + 1 : prev));
+          appliedInitialSeekForIdRef.current = null;
+          setRetryAttempt((prev) => prev + 1);
         }
       };
-      window.addEventListener('online', handleOnline);
-      return () => window.removeEventListener('online', handleOnline);
+      window.addEventListener('online', tryRecoverNetworkDrop);
+      window.addEventListener('pageshow', tryRecoverNetworkDrop);
+      return () => {
+        window.removeEventListener('online', tryRecoverNetworkDrop);
+        window.removeEventListener('pageshow', tryRecoverNetworkDrop);
+      };
     }, []);
 
     // Cleanup timers on unmount
@@ -469,6 +483,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         }}
         onPlaying={() => {
           isSwitchingSrcRef.current = false;
+          lastHealthyPlaybackAtRef.current = Date.now();
           clearStallWatchdog();
           if (!activeRef.current) return;
           onStateChangeRef.current(true);
@@ -489,6 +504,13 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           const audio = e.currentTarget;
           const cur = audio.currentTime || 0;
           if (cur > 0) latestPosRef.current = cur;
+          if (
+            consecutiveErrorsRef.current > 0 &&
+            lastHealthyPlaybackAtRef.current > 0 &&
+            Date.now() - lastHealthyPlaybackAtRef.current >= 12000
+          ) {
+            consecutiveErrorsRef.current = 0;
+          }
           const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
           onTimeUpdateRef.current(cur, dur);
         }}

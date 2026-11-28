@@ -36,9 +36,43 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolveListenPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--port' && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  // In Cloud Run dev containers nginx occupies 8080 and proxies to 3000; avoid inheriting 8080 in dev mode.
+  if (process.env.NODE_ENV !== 'production' && envPort === 8080) {
+    return 3000;
+  }
+  return Number.isInteger(envPort) && envPort > 0 ? envPort : 3000;
+}
+
+function resolveListenHost(): string {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--host' && args[i + 1]) {
+      return args[i + 1];
+    } else if (arg.startsWith('--host=')) {
+      return arg.slice('--host='.length) || '0.0.0.0';
+    }
+  }
+  return '0.0.0.0';
+}
+
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  const PORT = resolveListenPort();
+  const HOST = resolveListenHost();
 
   app.use(express.json({ limit: '2mb' }));
   app.use(
@@ -567,8 +601,20 @@ async function startServer() {
 
       let upstream: globalThis.Response;
       try {
-        upstream = await fetchChunkWithRange(streamInfo, rangePlan.upstreamRangeHeader);
-        if (upstream.status === 403 || upstream.status === 410) {
+        try {
+          upstream = await fetchChunkWithRange(streamInfo, rangePlan.upstreamRangeHeader);
+        } catch (firstErr: unknown) {
+          if ((firstErr as { name?: string })?.name === 'AbortError') throw firstErr;
+          invalidateAudioStreamCache(videoId);
+          const refreshed = await resolveAudioStreamUrl(videoId, authConfig, { media: mediaType });
+          if (refreshed && /^https?:\/\//i.test(refreshed.url)) {
+            streamInfo = refreshed;
+            upstream = await fetchChunkWithRange(refreshed, rangePlan.upstreamRangeHeader);
+          } else {
+            throw firstErr;
+          }
+        }
+        if (upstream.status === 403 || upstream.status === 410 || upstream.status >= 500) {
           void upstream.body?.cancel().catch(() => {});
           invalidateAudioStreamCache(videoId);
           const refreshed = await resolveAudioStreamUrl(videoId, authConfig, { media: mediaType });
@@ -789,13 +835,14 @@ async function startServer() {
       });
     });
   } else {
-    const vite = await createViteServer({
+    const viteReady = createViteServer({
       server: {
         middlewareMode: true,
-        host: '0.0.0.0',
+        host: HOST,
         port: PORT,
         hmr: false,
         ws: false,
+        watch: null,
       },
       appType: 'spa',
     });
@@ -839,7 +886,11 @@ export function injectQuery(url) { return url; }
 export class ErrorOverlay {}
 `);
     });
-    app.use(vite.middlewares);
+    app.use((req: Request, res: Response, next: express.NextFunction) => {
+      viteReady
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   }
 
   app.use(
@@ -869,8 +920,12 @@ export class ErrorOverlay {}
     }
   );
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, HOST, () => {
     console.log(`CastTube server active on port ${PORT}`);
+  });
+  server.on('error', (err) => {
+    console.error('Server listen error:', err);
+    process.exit(1);
   });
 }
 

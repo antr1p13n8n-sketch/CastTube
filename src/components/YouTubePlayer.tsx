@@ -294,26 +294,32 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
               onStateChangeRef.current(true);
               startTimePolling();
             } else if (event.data === 2) {
-              // When minimized/backgrounded, retry at most 2 quick times.
-              // If the browser/OS still blocks iframe audio, sync UI & notification to paused
-              // so the user never sees a silent "playing" notification.
+              // When minimized/backgrounded, OS audio focus handoff often fires transient pause events.
+              // Perform progressive recovery retries before conceding paused state.
               if (
                 typeof document !== 'undefined' &&
                 document.visibilityState === 'hidden' &&
                 intendedPlayingRef.current &&
-                hiddenResumeCountRef.current < 2
+                hiddenResumeCountRef.current < 4
               ) {
                 hiddenResumeCountRef.current += 1;
-                try {
-                  playerRef.current?.playVideo?.();
-                } catch {
-                  // ignore
-                }
+                const retryDelay = hiddenResumeCountRef.current === 1 ? 120 : 420;
+                setTimeout(() => {
+                  if (!intendedPlayingRef.current || !playerRef.current) return;
+                  try {
+                    const st = playerRef.current.getPlayerState?.();
+                    if (st !== 1 && st !== 3) {
+                      playerRef.current.playVideo?.();
+                    }
+                  } catch {
+                    // ignore
+                  }
+                }, retryDelay);
                 if (verifyPauseTimerRef.current) clearTimeout(verifyPauseTimerRef.current);
                 verifyPauseTimerRef.current = setTimeout(() => {
                   try {
                     const state = playerRef.current?.getPlayerState?.();
-                    if (state !== 1 && state !== 3) {
+                    if (intendedPlayingRef.current && state !== 1 && state !== 3) {
                       onStateChangeRef.current(false);
                       stopTimePolling();
                     }
@@ -321,7 +327,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
                     onStateChangeRef.current(false);
                     stopTimePolling();
                   }
-                }, 700);
+                }, 2400);
                 return;
               }
               onStateChangeRef.current(false);
@@ -454,13 +460,35 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     }
   }, [currentVideo?.id, startTimePolling]);
 
-  // Attempt brief resume when tab moves to background; sync to paused if OS blocks it
+  // Multi-stage background continuity & resume recovery for mobile/desktop minimize transitions
   useEffect(() => {
     const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const clearAllTimers = () => {
+      while (timers.length > 0) {
+        const t = timers.pop();
+        if (t) clearTimeout(t);
+      }
+    };
+
+    const ensurePlayingNow = () => {
+      if (!intendedPlayingRef.current || !playerRef.current || !isReadyRef.current) return;
+      try {
+        const state = playerRef.current.getPlayerState?.();
+        if (state !== 1 && state !== 3) {
+          playerRef.current.playVideo?.();
+        }
+      } catch {
+        // ignore
+      }
+    };
 
     const handleVisibilityChange = () => {
+      clearAllTimers();
       if (document.visibilityState === 'visible') {
         hiddenResumeCountRef.current = 0;
+        if (intendedPlayingRef.current) {
+          ensurePlayingNow();
+        }
         return;
       }
 
@@ -470,38 +498,40 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         playerRef.current &&
         isReadyRef.current
       ) {
-        const retryTimer = setTimeout(() => {
-          try {
-            const state = playerRef.current?.getPlayerState?.();
-            if (state !== 1 && state !== 3 && intendedPlayingRef.current && hiddenResumeCountRef.current < 2) {
-              hiddenResumeCountRef.current += 1;
-              playerRef.current.playVideo();
-            }
-          } catch {
-            // ignore
-          }
-        }, 180);
+        for (const delayMs of [120, 480, 1100]) {
+          timers.push(
+            setTimeout(() => {
+              if (document.visibilityState !== 'hidden' || !intendedPlayingRef.current) return;
+              if (hiddenResumeCountRef.current < 4) {
+                hiddenResumeCountRef.current += 1;
+                ensurePlayingNow();
+              }
+            }, delayMs)
+          );
+        }
 
-        const verifyTimer = setTimeout(() => {
-          try {
-            const state = playerRef.current?.getPlayerState?.();
-            if (intendedPlayingRef.current && state !== 1 && state !== 3) {
-              onStateChangeRef.current(false);
-              stopTimePolling();
+        timers.push(
+          setTimeout(() => {
+            try {
+              const state = playerRef.current?.getPlayerState?.();
+              if (intendedPlayingRef.current && state !== 1 && state !== 3) {
+                onStateChangeRef.current(false);
+                stopTimePolling();
+              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
-          }
-        }, 850);
-
-        timers.push(retryTimer, verifyTimer);
+          }, 2600)
+        );
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pageshow', ensurePlayingNow);
     return () => {
-      timers.forEach((t) => clearTimeout(t));
+      clearAllTimers();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pageshow', ensurePlayingNow);
     };
   }, [stopTimePolling]);
 

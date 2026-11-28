@@ -1,11 +1,13 @@
 import { useEffect, useRef } from 'react';
 import { Video } from '../types';
+import { audioKeepAlive } from '../utils/audioKeepAlive';
 import { getPlaybackClockSnapshot, subscribePlaybackClock } from '../utils/playbackClock';
 
 interface UseBackgroundAudioOptions {
   currentVideo: Video | null;
   isPlaying: boolean;
   playbackRate: number;
+  closeGuardEnabled?: boolean;
   onPlay: () => void;
   onPause: () => void;
   onNext: () => void;
@@ -19,12 +21,14 @@ interface UseBackgroundAudioOptions {
 
 /**
  * Registers Media Session metadata, lock-screen / OS notification controls,
- * throttled playback position state, and visibility lifecycle hooks.
+ * Web Locks + Web Audio + Web Worker anti-freeze keep-alive,
+ * throttled playback position state, and accidental window-close protection.
  */
 export function useBackgroundAudio({
   currentVideo,
   isPlaying,
   playbackRate,
+  closeGuardEnabled = true,
   onPlay,
   onPause,
   onNext,
@@ -119,7 +123,19 @@ export function useBackgroundAudio({
     }
   }, [currentVideo?.id, currentVideo?.title, currentVideo?.channelTitle, currentVideo?.thumbnail]);
 
-  // 2. Keep Media Session playbackState & throttled position synced without App re-renders
+  // 2. Modern Anti-Freeze Keep-Alive (Web Lock + Silent Web Audio + Web Worker Tick)
+  useEffect(() => {
+    const active = Boolean(isPlaying && currentVideo);
+    audioKeepAlive.setActive(active);
+    if (active && currentVideo) {
+      audioKeepAlive.notifyPlaybackClaim(currentVideo.id);
+    }
+    return () => {
+      audioKeepAlive.setActive(false);
+    };
+  }, [isPlaying, currentVideo?.id]);
+
+  // 3. Keep Media Session playbackState & position synced via both clock & Worker heartbeat
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
 
@@ -147,17 +163,40 @@ export function useBackgroundAudio({
 
     pushPosition();
     let lastSyncMs = Date.now();
-    const unsub = subscribePlaybackClock(() => {
+    const unsubClock = subscribePlaybackClock(() => {
       const now = Date.now();
       if (now - lastSyncMs >= 2000) {
         lastSyncMs = now;
         pushPosition();
       }
     });
-    return unsub;
+    const unsubBeat = audioKeepAlive.subscribeHeartbeat(() => {
+      const now = Date.now();
+      if (now - lastSyncMs >= 2000) {
+        lastSyncMs = now;
+        pushPosition();
+      }
+    });
+    return () => {
+      unsubClock();
+      unsubBeat();
+    };
   }, [isPlaying, playbackRate, currentVideo?.id]);
 
-  // 3. Re-assert Media Session & notify handler when app goes to background / returns
+  // 4. Accidental Main-Window Close Guard while audio is actively playing
+  useEffect(() => {
+    if (!closeGuardEnabled || !isPlaying || !currentVideo || typeof window === 'undefined') return;
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [closeGuardEnabled, isPlaying, currentVideo?.id]);
+
+  // 5. Re-assert Media Session & notify handler when app goes to background / returns
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
@@ -172,6 +211,13 @@ export function useBackgroundAudio({
           handlersRef.current.onVisibilityHiddenWhilePlaying?.();
         }
       } else {
+        if ('mediaSession' in navigator) {
+          try {
+            navigator.mediaSession.playbackState = isPlayingRef.current ? 'playing' : 'paused';
+          } catch {
+            // ignore
+          }
+        }
         handlersRef.current.onVisibilityVisible?.();
       }
     };

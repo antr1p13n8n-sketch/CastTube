@@ -104,6 +104,8 @@ export function useFloatingMiniPlayer({
   const wasHiddenSinceOpenRef = useRef(false);
   const openedByMinimizeRef = useRef(false);
   const lastAutoTriggerAtRef = useRef(0);
+  const exitingOsPipRef = useRef(false);
+  const osPipPauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const propsRef = useRef({
     currentVideo,
@@ -160,6 +162,11 @@ export function useFloatingMiniPlayer({
   const isSupported = true;
 
   const exitActiveOsPip = useCallback(() => {
+    exitingOsPipRef.current = true;
+    if (osPipPauseTimerRef.current) {
+      clearTimeout(osPipPauseTimerRef.current);
+      osPipPauseTimerRef.current = null;
+    }
     const vp = videoPipStateRef.current;
     if (vp.drawInterval) {
       clearInterval(vp.drawInterval);
@@ -186,6 +193,9 @@ export function useFloatingMiniPlayer({
         // ignore
       }
     }
+    setTimeout(() => {
+      exitingOsPipRef.current = false;
+    }, 450);
   }, []);
 
   const destroyVideoPip = useCallback(() => {
@@ -806,6 +816,12 @@ export function useFloatingMiniPlayer({
               videoPipStateRef.current.cleanupListeners = null;
             }
             const onLeavePip = () => {
+              // Mark exiting immediately so any paired `pause` event fired during OS PiP window dismissal never pauses audio
+              exitingOsPipRef.current = true;
+              if (osPipPauseTimerRef.current) {
+                clearTimeout(osPipPauseTimerRef.current);
+                osPipPauseTimerRef.current = null;
+              }
               exitActiveOsPip();
               if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
                 isOpenRef.current = true;
@@ -825,25 +841,41 @@ export function useFloatingMiniPlayer({
               }
             };
             const onVideoPlay = () => {
-              if (!syncingVideoPipRef.current && !propsRef.current.isPlaying) {
+              if (osPipPauseTimerRef.current) {
+                clearTimeout(osPipPauseTimerRef.current);
+                osPipPauseTimerRef.current = null;
+              }
+              if (!syncingVideoPipRef.current && !exitingOsPipRef.current && !propsRef.current.isPlaying) {
                 propsRef.current.onPlayPause();
               }
             };
             const onVideoPause = () => {
-              if (
-                !syncingVideoPipRef.current &&
-                propsRef.current.isPlaying &&
-                (document.pictureInPictureElement === videoEl ||
-                  videoEl.webkitPresentationMode === 'picture-in-picture')
-              ) {
-                propsRef.current.onPlayPause();
+              if (osPipPauseTimerRef.current) {
+                clearTimeout(osPipPauseTimerRef.current);
+                osPipPauseTimerRef.current = null;
               }
+              // Defer briefly because Android Chrome & iOS Safari emit `pause` right before `leavepictureinpicture`
+              // when closing the PiP popup window; audio must continue uninterrupted when PiP is closed.
+              osPipPauseTimerRef.current = setTimeout(() => {
+                osPipPauseTimerRef.current = null;
+                if (exitingOsPipRef.current || syncingVideoPipRef.current) return;
+                const stillInPip =
+                  (typeof document !== 'undefined' && document.pictureInPictureElement === videoEl) ||
+                  videoEl.webkitPresentationMode === 'picture-in-picture';
+                if (stillInPip && videoEl.paused && propsRef.current.isPlaying) {
+                  propsRef.current.onPlayPause();
+                }
+              }, 240);
             };
             videoEl.addEventListener('leavepictureinpicture', onLeavePip);
             videoEl.addEventListener('webkitpresentationmodechanged', onWebkitMode);
             videoEl.addEventListener('play', onVideoPlay);
             videoEl.addEventListener('pause', onVideoPause);
             videoPipStateRef.current.cleanupListeners = () => {
+              if (osPipPauseTimerRef.current) {
+                clearTimeout(osPipPauseTimerRef.current);
+                osPipPauseTimerRef.current = null;
+              }
               videoEl.removeEventListener('leavepictureinpicture', onLeavePip);
               videoEl.removeEventListener('webkitpresentationmodechanged', onWebkitMode);
               videoEl.removeEventListener('play', onVideoPlay);

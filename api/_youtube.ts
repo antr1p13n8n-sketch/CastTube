@@ -2029,7 +2029,12 @@ export function buildContentDispositionHeader(filename: string): string {
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
-const INNERTUBE_AUDIO_CLIENTS = [
+const INNERTUBE_AUDIO_CLIENTS: Array<{
+  userAgent: string;
+  origin?: string;
+  thirdPartyEmbedUrl?: string;
+  client: Record<string, any>;
+}> = [
   {
     userAgent:
       'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
@@ -2052,6 +2057,27 @@ const INNERTUBE_AUDIO_CLIENTS = [
       deviceModel: 'iPhone16,2',
       osName: 'iPhone',
       osVersion: '18.3.2.22D82',
+    },
+  },
+  {
+    userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    origin: 'https://www.youtube.com',
+    thirdPartyEmbedUrl: 'https://www.youtube.com/',
+    client: {
+      clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+      clientVersion: '2.0',
+      clientScreen: 'EMBED',
+    },
+  },
+  {
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+    origin: 'https://www.youtube.com',
+    thirdPartyEmbedUrl: 'https://www.youtube.com/',
+    client: {
+      clientName: 'WEB_EMBEDDED_PLAYER',
+      clientVersion: '1.20250219.01.00',
+      clientScreen: 'EMBED',
     },
   },
   {
@@ -2192,6 +2218,8 @@ const INNERTUBE_CLIENT_USER_AGENTS: Record<string, string> = {
   ANDROID_MUSIC:
     'com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14; en_US; Pixel 8) gzip',
   TV: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+  TV_EMBEDDED: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+  WEB_EMBEDDED: DEFAULT_BROWSER_UA,
 };
 
 async function resolveViaYouTubeJs(
@@ -2237,11 +2265,13 @@ async function resolveViaYouTubeJs(
       generateSessionLocally: !activeOAuth && !hasLoggedInCookies,
     });
 
-    const clientsToTry: Array<'TV' | 'ANDROID_VR' | 'IOS' | 'MWEB' | 'WEB'> = activeOAuth
-      ? ['TV', 'ANDROID_VR', 'IOS', 'WEB']
+    const clientsToTry: Array<
+      'TV' | 'TV_EMBEDDED' | 'WEB_EMBEDDED' | 'ANDROID_VR' | 'IOS' | 'MWEB' | 'WEB'
+    > = activeOAuth
+      ? ['TV', 'TV_EMBEDDED', 'ANDROID_VR', 'IOS', 'WEB']
       : hasLoggedInCookies
-      ? ['MWEB', 'WEB', 'TV', 'IOS', 'ANDROID_VR']
-      : ['ANDROID_VR', 'IOS', 'MWEB', 'WEB'];
+      ? ['MWEB', 'WEB', 'TV', 'TV_EMBEDDED', 'IOS', 'ANDROID_VR']
+      : ['TV_EMBEDDED', 'WEB_EMBEDDED', 'ANDROID_VR', 'IOS', 'MWEB', 'WEB'];
 
     for (const client of clientsToTry) {
       try {
@@ -2351,11 +2381,15 @@ export async function resolveAudioStreamInfo(
   let effectiveCookies =
     normalizeYouTubeCookies(authConfig?.cookies) ||
     normalizeYouTubeCookies(process.env.YOUTUBE_COOKIES);
+  let guestVisitorData: string | undefined;
   if (!effectiveCookies && !authConfig?.oauthTokens) {
     try {
       const autoGuest = await getCachedAutoYouTubeCookies();
       if (autoGuest.cookies) {
         effectiveCookies = autoGuest.cookies;
+      }
+      if (autoGuest.visitorData) {
+        guestVisitorData = autoGuest.visitorData;
       }
     } catch {
       // non-fatal fallback without guest cookies
@@ -2420,7 +2454,7 @@ export async function resolveAudioStreamInfo(
       detectedReason = authRes.reason;
     }
 
-    // 3. Fast parallel direct InnerTube clients (ANDROID_VR, IOS, ANDROID_MUSIC)
+    // 3. Fast parallel direct InnerTube clients (ANDROID_VR, IOS, TV_EMBEDDED, WEB_EMBEDDED, ANDROID_MUSIC)
     const clientAttempts = INNERTUBE_AUDIO_CLIENTS.map(async (cfg): Promise<{
       stream: ResolvedAudioStream | null;
       status: AudioStreamFailureReason;
@@ -2431,7 +2465,14 @@ export async function resolveAudioStreamInfo(
           'Content-Type': 'application/json',
           'User-Agent': cfg.userAgent,
         };
-        if (hasRealUserAuth && effectiveAuth.cookies) {
+        if (guestVisitorData) {
+          headers['X-Goog-Visitor-Id'] = guestVisitorData;
+        }
+        if (cfg.origin) {
+          headers['Origin'] = cfg.origin;
+          headers['Referer'] = cfg.thirdPartyEmbedUrl || `${cfg.origin}/`;
+        }
+        if (effectiveAuth.cookies) {
           headers['Cookie'] = effectiveAuth.cookies;
         }
 
@@ -2443,7 +2484,13 @@ export async function resolveAudioStreamInfo(
             body: JSON.stringify({
               videoId,
               context: {
-                client: cfg.client,
+                client: {
+                  ...cfg.client,
+                  ...(guestVisitorData ? { visitorData: guestVisitorData } : {}),
+                },
+                ...(cfg.thirdPartyEmbedUrl
+                  ? { thirdParty: { embedUrl: cfg.thirdPartyEmbedUrl } }
+                  : {}),
               },
               contentCheckOk: true,
               racyCheckOk: true,
