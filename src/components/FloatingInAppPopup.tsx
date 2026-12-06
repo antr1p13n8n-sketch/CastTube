@@ -18,7 +18,7 @@ import {
   Minimize2,
   GripHorizontal,
   Headphones,
-  ExternalLink,
+  PictureInPicture2,
   SlidersHorizontal,
   LocateFixed,
   Volume2,
@@ -582,11 +582,12 @@ export const FloatingInAppPopup: React.FC<FloatingInAppPopupProps> = React.memo(
                   <button
                     type="button"
                     onClick={onOpenOsPip}
-                    className="min-w-[34px] min-h-[34px] sm:min-w-[30px] sm:min-h-[30px] flex items-center justify-center rounded-lg text-slate-500 hover:text-cyan-600 dark:text-slate-400 dark:hover:text-cyan-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer touch-manipulation"
-                    title="Lepas ke Jendela Audio Mengambang OS"
-                    aria-label="Lepas ke Jendela Audio Mengambang OS"
+                    className="min-h-[34px] sm:min-h-[30px] px-2 flex items-center justify-center gap-1 rounded-lg text-[11px] font-bold casttube-soft-surface casttube-accent-text border hover:brightness-95 dark:hover:brightness-110 transition-all cursor-pointer touch-manipulation"
+                    title="Lepas ke Jendela Audio Mengambang OS (PiP)"
+                    aria-label="Lepas ke Jendela Audio Mengambang OS (PiP)"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" />
+                    <PictureInPicture2 className="w-3.5 h-3.5" />
+                    <span>PiP</span>
                   </button>
                 )}
                 {onOpenSettings && (

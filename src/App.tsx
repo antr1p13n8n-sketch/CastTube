@@ -2948,6 +2948,31 @@ export default function App() {
   }, [activeTab, showBgAudioNotice]);
   handleCloseFloatingPopupRef.current = handleCloseFloatingPopup;
 
+  const handleOpenOsPipPopup = useCallback(async () => {
+    nativeAudioRef.current?.unlock();
+    floatingMiniPlayerRef.current.primeOsPip();
+    const targetVideo = currentVideoRef.current;
+    if (targetVideo && !isPlayingRef.current) {
+      if (!useNativeAudioRef.current) {
+        const snap = getPlaybackClockSnapshot();
+        const resumeSec =
+          snap.videoId === targetVideo.id && snap.currentTime > 0
+            ? snap.currentTime
+            : playbackProgressMapRef.current[targetVideo.id]?.currentTime || 0;
+        youTubePlayerRef.current?.playNow(targetVideo.id, resumeSec);
+      }
+      setIsPlaying(true);
+    }
+    const resultMode = await floatingMiniPlayerRef.current.openOsPipWindow({ manual: true });
+    if (resultMode === 'inapp') {
+      showBgAudioNotice(
+        'Browser HP ini membatasi jendela PiP di luar aplikasi — Popup Audio Dalam Aplikasi tetap aktif.'
+      );
+    } else if (resultMode === 'video' || resultMode === 'document') {
+      showBgAudioNotice('Jendela Audio Mengambang (PiP) aktif di atas layar.');
+    }
+  }, [showBgAudioNotice]);
+
   const handleExpandInAppPopup = useCallback(() => {
     if (useNativeAudioRef.current) {
       nativeAudioRef.current?.unlock();
@@ -3182,6 +3207,7 @@ export default function App() {
                 currentVideo={currentVideo}
                 queue={queue}
                 isMiniPiP={false}
+                isBackgroundAudioHost={!(activeTab === 'player' && playerMode === 'video')}
                 onExpandPiP={handleExpandPiP}
                 onSwitchToAudio={handleSwitchToAudioMode}
                 onPlayVideo={handlePlayVideoQueueItem}
@@ -3863,9 +3889,7 @@ export default function App() {
         hasPrev={Boolean(currentVideo)}
         hasNext={queue.length > 0}
         canOpenOsPip={floatingMiniPlayer.canOpenOsPip}
-        onOpenOsPip={() => {
-          void floatingMiniPlayer.openOsPipWindow({ manual: true });
-        }}
+        onOpenOsPip={handleOpenOsPipPopup}
         onOpenSettings={handleOpenBackgroundAudioPopup}
         onPlayPause={handlePlayPause}
         onSkipBack={handleSkipBack}
@@ -3968,9 +3992,11 @@ export default function App() {
             usingNativeAudio={useNativeAudio}
             isFloatingSupported={floatingMiniPlayer.isSupported}
             supportsAutoPip={floatingMiniPlayer.supportsAutoPip}
+            canOpenOsPip={floatingMiniPlayer.canOpenOsPip}
             isFloatingOpen={floatingMiniPlayer.isOpen}
             floatingError={floatingMiniPlayer.error}
             onToggleFloatingPopup={handleToggleFloatingPopup}
+            onOpenOsPip={handleOpenOsPipPopup}
             onOpenExtractorAuth={handleOpenAudioExtractorSettings}
             onAutoCookieReady={handleAutoCookieReady}
           />

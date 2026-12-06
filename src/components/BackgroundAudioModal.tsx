@@ -52,9 +52,11 @@ interface BackgroundAudioModalProps {
   usingNativeAudio: boolean;
   isFloatingSupported: boolean;
   supportsAutoPip?: boolean;
+  canOpenOsPip?: boolean;
   isFloatingOpen: boolean;
   floatingError: string | null;
   onToggleFloatingPopup: () => Promise<boolean>;
+  onOpenOsPip?: () => Promise<void> | void;
   onOpenExtractorAuth: () => void;
   onAutoCookieReady?: () => void;
 }
@@ -73,15 +75,18 @@ export const BackgroundAudioModal: React.FC<BackgroundAudioModalProps> = ({
   usingNativeAudio,
   isFloatingSupported,
   supportsAutoPip = false,
+  canOpenOsPip = false,
   isFloatingOpen,
   floatingError,
   onToggleFloatingPopup,
+  onOpenOsPip,
   onOpenExtractorAuth,
   onAutoCookieReady,
 }) => {
   const [activeSection, setActiveSection] = useState<SettingsModalTab>(initialTab);
   const [draft, setDraft] = useState<BackgroundAudioSettings>(settings);
   const [isTogglingPip, setIsTogglingPip] = useState(false);
+  const [isOpeningOsPip, setIsOpeningOsPip] = useState(false);
   const [isSettingCookie, setIsSettingCookie] = useState(false);
   const [cookieStatus, setCookieStatus] = useState<'none' | 'auto' | 'account'>('none');
   const [cookieNote, setCookieNote] = useState<string | null>(null);
@@ -167,6 +172,16 @@ export const BackgroundAudioModal: React.FC<BackgroundAudioModalProps> = ({
       await onToggleFloatingPopup();
     } finally {
       setIsTogglingPip(false);
+    }
+  };
+
+  const handleOpenOsPipClick = async () => {
+    if (!onOpenOsPip) return;
+    setIsOpeningOsPip(true);
+    try {
+      await onOpenOsPip();
+    } finally {
+      setIsOpeningOsPip(false);
     }
   };
 
@@ -694,22 +709,36 @@ export const BackgroundAudioModal: React.FC<BackgroundAudioModalProps> = ({
                             Aktifkan popup khusus audio sekarang — hemat kuota, ringan, dan bebas geser ke sudut mana pun.
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={handleTogglePip}
-                          disabled={isTogglingPip}
-                          className={`px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer disabled:opacity-50 ${
-                            isFloatingOpen
-                              ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
-                              : 'casttube-gradient-btn hover:brightness-110'
-                          }`}
-                        >
-                          {isTogglingPip
-                            ? 'Membuka...'
-                            : isFloatingOpen
-                            ? 'Tutup Popup'
-                            : 'Aktifkan Popup'}
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {canOpenOsPip && onOpenOsPip && (
+                            <button
+                              type="button"
+                              onClick={handleOpenOsPipClick}
+                              disabled={isOpeningOsPip || !currentVideo}
+                              className="px-3 py-2 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 casttube-gradient-btn hover:brightness-110 transition-all cursor-pointer disabled:opacity-50"
+                            >
+                              {isOpeningOsPip ? 'Membuka...' : 'Buka PiP'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleTogglePip}
+                            disabled={isTogglingPip}
+                            className={`px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer disabled:opacity-50 ${
+                              isFloatingOpen
+                                ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                                : canOpenOsPip && onOpenOsPip
+                                ? 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                : 'casttube-gradient-btn hover:brightness-110'
+                            }`}
+                          >
+                            {isTogglingPip
+                              ? 'Membuka...'
+                              : isFloatingOpen
+                              ? 'Tutup Popup'
+                              : 'Aktifkan Popup'}
+                          </button>
+                        </div>
                       </div>
                       {floatingError && (
                         <div className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">

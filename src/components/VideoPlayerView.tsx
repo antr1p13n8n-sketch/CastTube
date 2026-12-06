@@ -33,6 +33,7 @@ interface VideoPlayerViewProps {
   onClearQueue?: () => void;
   playerSlot?: React.ReactNode;
   isMiniPiP?: boolean;
+  isBackgroundAudioHost?: boolean;
   onExpandPiP?: () => void;
   downloadState?: AudioDownloadItem;
   onDownloadAudio?: (video: Video) => void;
@@ -60,6 +61,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = React.memo(({
   onClearQueue,
   playerSlot,
   isMiniPiP = false,
+  isBackgroundAudioHost = false,
   onExpandPiP,
   downloadState,
   onDownloadAudio,
@@ -112,6 +114,14 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = React.memo(({
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
   };
+
+  if (isBackgroundAudioHost) {
+    return (
+      <div className="w-full h-full bg-black overflow-hidden">
+        {playerSlot}
+      </div>
+    );
+  }
 
   if (isMiniPiP) {
     return (
