@@ -8,6 +8,59 @@ import { audioKeepAlive } from '../utils/audioKeepAlive';
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
+let cachedSilentKeepAliveUrl: string | null = null;
+
+function getSilentKeepAliveWavUrl(): string {
+  if (cachedSilentKeepAliveUrl) return cachedSilentKeepAliveUrl;
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return SILENT_WAV_DATA_URI;
+  }
+  try {
+    const sampleRate = 8000;
+    const numSamples = sampleRate; // 1 full second avoids micro-looping overhead
+    const dataByteLength = numSamples * 2;
+    const buffer = new ArrayBuffer(44 + dataByteLength);
+    const view = new DataView(buffer);
+
+    const writeStr = (offset: number, str: string) => {
+      for (let i = 0; i < str.length; i++) {
+        view.setUint8(offset + i, str.charCodeAt(i));
+      }
+    };
+
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataByteLength, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true); // PCM chunk size
+    view.setUint16(20, 1, true); // AudioFormat = PCM
+    view.setUint16(22, 1, true); // NumChannels = 1
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true); // ByteRate
+    view.setUint16(32, 2, true); // BlockAlign
+    view.setUint16(34, 16, true); // BitsPerSample
+    writeStr(36, 'data');
+    view.setUint32(40, dataByteLength, true);
+
+    for (let i = 0; i < numSamples; i++) {
+      // Sub-audible 1 Hz sample (±1 LSB ≈ -90 dB) keeps mobile audio session alive
+      const sample = Math.round(Math.sin((2 * Math.PI * i) / sampleRate));
+      view.setInt16(44 + i * 2, sample, true);
+    }
+
+    const blob = new Blob([buffer], { type: 'audio/wav' });
+    cachedSilentKeepAliveUrl = URL.createObjectURL(blob);
+    return cachedSilentKeepAliveUrl;
+  } catch {
+    return SILENT_WAV_DATA_URI;
+  }
+}
+
+function isKeepAliveSrc(src: string | null | undefined): boolean {
+  if (!src) return false;
+  return src.startsWith('data:audio/wav') || (cachedSilentKeepAliveUrl !== null && src === cachedSilentKeepAliveUrl);
+}
+
 export interface NativeAudioHandle {
   unlock: () => void;
   seek: (seconds: number) => void;
@@ -34,7 +87,7 @@ interface NativeAudioPlayerProps {
  * Persistent HTML5 <audio> playback engine.
  * Keeping a single <audio> node mounted in the DOM and unlocking it inside user
  * gesture handlers preserves mobile background & lock-screen playback permissions
- * across track transitions and app minimization on Android Chrome, iOS Safari, Desktop, and PWAs.
+ * across Video->Audio handoffs, track transitions, and screen lock on Android, iOS, Desktop, and PWAs.
  */
 export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayerProps>(
   function NativeAudioPlayer(
@@ -62,7 +115,10 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const switchGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const stallWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const hiddenPauseGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const recoveryTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
     const isSwitchingSrcRef = useRef(false);
+    const prevStreamUrlRef = useRef<string | undefined>(undefined);
     const appliedInitialSeekForIdRef = useRef<string | null>(null);
     const latestPosRef = useRef<number>(initialSeekSeconds || 0);
     const consecutiveErrorsRef = useRef<number>(0);
@@ -74,6 +130,8 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     keepAlivePrimedRef.current = keepAlivePrimed;
     const isPlayingRef = useRef(isPlaying);
     isPlayingRef.current = isPlaying;
+    const intendedPlayingRef = useRef(isPlaying);
+    intendedPlayingRef.current = isPlaying;
     const videoIdRef = useRef<string | null>(currentVideo?.id || null);
     videoIdRef.current = currentVideo?.id || null;
     const retryAttemptRef = useRef(retryAttempt);
@@ -97,14 +155,28 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     const onFallbackNeededRef = useRef(onFallbackNeeded);
     onFallbackNeededRef.current = onFallbackNeeded;
 
+    const silentUrl = getSilentKeepAliveWavUrl();
     const streamUrl =
       active && currentVideo
         ? `/api/youtube/audio-stream?videoId=${encodeURIComponent(currentVideo.id)}${
             retryAttempt > 0 ? `&r=${retryAttempt}` : ''
           }`
         : keepAlivePrimed && currentVideo
-        ? SILENT_WAV_DATA_URI
+        ? silentUrl
         : undefined;
+
+    const clearHiddenPauseRecovery = useCallback(() => {
+      if (hiddenPauseGuardTimerRef.current) {
+        clearTimeout(hiddenPauseGuardTimerRef.current);
+        hiddenPauseGuardTimerRef.current = null;
+      }
+      if (recoveryTimersRef.current.length > 0) {
+        for (const t of recoveryTimersRef.current) {
+          clearTimeout(t);
+        }
+        recoveryTimersRef.current = [];
+      }
+    }, []);
 
     useImperativeHandle(ref, () => ({
       unlock() {
@@ -127,22 +199,22 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         }
         if (!audio) return;
         try {
-          audio.muted = isMuted;
-          audio.volume = Math.max(0, Math.min(1, volume / 100));
+          audio.muted = !activeRef.current || isMutedRef.current;
+          audio.volume = Math.max(0, Math.min(1, volumeRef.current / 100));
           // Touching play() inside a synchronous user click primes mobile browsers
-          // so subsequent async/background play() calls remain authorized.
-          if (activeRef.current && audio.src && !audio.src.startsWith('data:')) {
+          // so subsequent async/background play() calls (including Video->Audio minimize handoff) remain authorized.
+          if (activeRef.current && audio.src && !isKeepAliveSrc(audio.src)) {
             if (audio.paused) {
               void audio.play().catch(() => {});
             }
           } else {
-            // Keep silent keep-alive looping until the real stream swaps in so iOS Safari / Android Chrome
-            // retains the active user-gesture audio session across async stream probing.
+            const wavUrl = getSilentKeepAliveWavUrl();
             audio.loop = true;
+            audio.muted = true;
             const currentAttr = audio.getAttribute('src');
-            if (!currentAttr || currentAttr === SILENT_WAV_DATA_URI) {
+            if (!currentAttr || isKeepAliveSrc(currentAttr)) {
               if (!currentAttr) {
-                audio.src = SILENT_WAV_DATA_URI;
+                audio.src = wavUrl;
               }
               if (audio.paused) {
                 void audio.play().catch(() => {});
@@ -216,7 +288,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
             // ignore
           }
         }
-        audio.muted = isMutedRef.current;
+        audio.muted = !activeRef.current || isMutedRef.current;
         audio.volume = Math.max(0, Math.min(1, volumeRef.current / 100));
         applyPreservesPitch(audio);
         try {
@@ -302,16 +374,21 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       appliedInitialSeekForIdRef.current = null;
       latestPosRef.current = initialSeekSeconds || 0;
       clearStallWatchdog();
+      clearHiddenPauseRecovery();
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
-    }, [currentVideo?.id, clearStallWatchdog]);
+    }, [currentVideo?.id, clearStallWatchdog, clearHiddenPauseRecovery]);
 
     // Protect isPlaying against spurious browser `pause` events fired while swapping `src`
+    // and ensure smooth muted->unmuted handoff when Video switches to Audio on minimize/screen-lock.
     useEffect(() => {
       const audio = audioRef.current;
       if (!audio) return;
+
+      const prevUrl = prevStreamUrlRef.current;
+      prevStreamUrlRef.current = streamUrl;
 
       if (switchGuardTimerRef.current) {
         clearTimeout(switchGuardTimerRef.current);
@@ -322,31 +399,60 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         isSwitchingSrcRef.current = false;
         appliedInitialSeekForIdRef.current = null;
         latestPosRef.current = 0;
+        clearHiddenPauseRecovery();
         audio.loop = false;
+        audio.muted = true;
+        const wavUrl = getSilentKeepAliveWavUrl();
         const curSrc = audio.getAttribute('src');
-        if (curSrc && curSrc !== SILENT_WAV_DATA_URI) {
+        if (curSrc && !isKeepAliveSrc(curSrc)) {
           if (!audio.paused) audio.pause();
           // Keep tiny silent WAV src instead of removeAttribute('src')+load() so iOS/Android
           // preserves user-gesture activation on this <audio> node for seamless background handoff.
-          audio.src = SILENT_WAV_DATA_URI;
+          audio.src = wavUrl;
         }
         return;
       }
 
       if (!active && keepAlivePrimed) {
         isSwitchingSrcRef.current = true;
+        clearHiddenPauseRecovery();
         audio.loop = true;
+        audio.muted = true;
         if (isPlayingRef.current && audio.paused && streamUrl) {
           void audio.play().catch(() => {});
         }
         return;
       }
 
+      // Active native audio mode
       audio.loop = false;
+      audio.muted = isMutedRef.current;
+      audio.volume = Math.max(0, Math.min(1, volumeRef.current / 100));
       isSwitchingSrcRef.current = true;
       switchGuardTimerRef.current = setTimeout(() => {
         isSwitchingSrcRef.current = false;
-      }, 4000);
+      }, 4500);
+
+      if (streamUrl && prevUrl !== streamUrl) {
+        if (audio.getAttribute('src') !== streamUrl) {
+          audio.src = streamUrl;
+        }
+        try {
+          audio.load();
+        } catch {
+          // ignore load errors
+        }
+        if (isPlayingRef.current) {
+          void audio.play().catch((err: unknown) => {
+            const name = (err as { name?: string })?.name;
+            if (name === 'NotAllowedError') {
+              onStateChangeRef.current(false);
+            } else if (name === 'NotSupportedError') {
+              handleStreamFailure();
+            }
+          });
+        }
+      }
 
       return () => {
         if (switchGuardTimerRef.current) {
@@ -354,7 +460,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           switchGuardTimerRef.current = null;
         }
       };
-    }, [active, keepAlivePrimed, streamUrl]);
+    }, [active, keepAlivePrimed, streamUrl, clearHiddenPauseRecovery, handleStreamFailure]);
 
     // Sync play / pause state cleanly
     useEffect(() => {
@@ -374,19 +480,20 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         }
       } else {
         isSwitchingSrcRef.current = false;
+        clearHiddenPauseRecovery();
         if (!audio.paused) {
           audio.pause();
         }
       }
-    }, [active, isPlaying, currentVideo?.id, retryAttempt, handleStreamFailure]);
+    }, [active, isPlaying, currentVideo?.id, retryAttempt, handleStreamFailure, clearHiddenPauseRecovery]);
 
-    // Sync volume & mute
+    // Sync volume & mute (force muted whenever keep-alive is running in the background of Video mode)
     useEffect(() => {
       const audio = audioRef.current;
       if (!audio) return;
-      audio.muted = isMuted;
+      audio.muted = !active || isMuted;
       audio.volume = Math.max(0, Math.min(1, volume / 100));
-    }, [volume, isMuted]);
+    }, [active, volume, isMuted]);
 
     // Sync playback rate & pitch preservation
     useEffect(() => {
@@ -415,8 +522,32 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       onSeekHandledRef.current();
     }, [seekCommand, active]);
 
-    // Recover automatically if device reconnects to WiFi / 4G or wakes from deep sleep while playing
+    // Re-assert audio playback when minimized / screen-locked or when network/device recovers
     useEffect(() => {
+      const handleVisibilityRecover = () => {
+        if (document.visibilityState !== 'hidden') return;
+        const audio = audioRef.current;
+        if (!audio || !activeRef.current || !intendedPlayingRef.current || audio.ended) return;
+
+        for (const delay of [90, 360]) {
+          const timer = setTimeout(() => {
+            const el = audioRef.current;
+            if (
+              el &&
+              document.visibilityState === 'hidden' &&
+              activeRef.current &&
+              intendedPlayingRef.current &&
+              el.paused &&
+              !el.ended
+            ) {
+              el.muted = isMutedRef.current;
+              void el.play().catch(() => {});
+            }
+          }, delay);
+          recoveryTimersRef.current.push(timer);
+        }
+      };
+
       const tryRecoverNetworkDrop = () => {
         const audio = audioRef.current;
         if (
@@ -431,9 +562,12 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           setRetryAttempt((prev) => prev + 1);
         }
       };
+
+      document.addEventListener('visibilitychange', handleVisibilityRecover);
       window.addEventListener('online', tryRecoverNetworkDrop);
       window.addEventListener('pageshow', tryRecoverNetworkDrop);
       return () => {
+        document.removeEventListener('visibilitychange', handleVisibilityRecover);
         window.removeEventListener('online', tryRecoverNetworkDrop);
         window.removeEventListener('pageshow', tryRecoverNetworkDrop);
       };
@@ -443,10 +577,11 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     useEffect(() => {
       return () => {
         clearStallWatchdog();
+        clearHiddenPauseRecovery();
         if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
         if (switchGuardTimerRef.current) clearTimeout(switchGuardTimerRef.current);
       };
-    }, [clearStallWatchdog]);
+    }, [clearStallWatchdog, clearHiddenPauseRecovery]);
 
     return (
       <audio
@@ -485,6 +620,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           isSwitchingSrcRef.current = false;
           lastHealthyPlaybackAtRef.current = Date.now();
           clearStallWatchdog();
+          clearHiddenPauseRecovery();
           if (!activeRef.current) return;
           onStateChangeRef.current(true);
         }}
@@ -517,24 +653,61 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         onPlay={() => {
           isSwitchingSrcRef.current = false;
           clearStallWatchdog();
+          clearHiddenPauseRecovery();
           if (!activeRef.current) return;
           onStateChangeRef.current(true);
         }}
         onPause={(e) => {
           clearStallWatchdog();
           if (!activeRef.current || isSwitchingSrcRef.current) return;
-          if (!e.currentTarget.ended) {
-            onStateChangeRef.current(false);
+          if (e.currentTarget.ended) return;
+
+          // Guard against spurious OS pause events emitted during screen-lock / app switch on Android & iOS
+          if (document.visibilityState === 'hidden' && intendedPlayingRef.current) {
+            clearHiddenPauseRecovery();
+            for (const delay of [90, 380, 950]) {
+              const timer = setTimeout(() => {
+                const audio = audioRef.current;
+                if (
+                  audio &&
+                  activeRef.current &&
+                  intendedPlayingRef.current &&
+                  audio.paused &&
+                  !audio.ended
+                ) {
+                  void audio.play().catch(() => {});
+                }
+              }, delay);
+              recoveryTimersRef.current.push(timer);
+            }
+            hiddenPauseGuardTimerRef.current = setTimeout(() => {
+              hiddenPauseGuardTimerRef.current = null;
+              const audio = audioRef.current;
+              if (
+                audio &&
+                activeRef.current &&
+                intendedPlayingRef.current &&
+                audio.paused &&
+                !audio.ended
+              ) {
+                onStateChangeRef.current(false);
+              }
+            }, 1300);
+            return;
           }
+
+          onStateChangeRef.current(false);
         }}
         onEnded={() => {
           clearStallWatchdog();
+          clearHiddenPauseRecovery();
           if (!activeRef.current) return;
           isSwitchingSrcRef.current = true;
           onEndedRef.current();
         }}
         onError={() => {
           clearStallWatchdog();
+          clearHiddenPauseRecovery();
           handleStreamFailure();
         }}
         className="fixed opacity-0 pointer-events-none w-1 h-1 -z-50"

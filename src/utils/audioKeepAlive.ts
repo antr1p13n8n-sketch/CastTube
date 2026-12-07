@@ -29,7 +29,17 @@ class AudioKeepAliveEngine {
     if (this.visibilityBound || typeof document === 'undefined') return;
     this.visibilityBound = true;
     const onRestore = () => {
-      if (this.isActive && this.audioCtx && this.audioCtx.state === 'suspended') {
+      if (!this.isActive) return;
+      if (document.visibilityState === 'hidden') {
+        if (this.audioCtx && this.audioCtx.state === 'suspended') {
+          void this.audioCtx.resume().catch(() => {});
+        }
+        this.emitTick();
+        return;
+      }
+      if (!this.sourceNode) {
+        this.startSilentAudioGraph();
+      } else if (this.audioCtx && this.audioCtx.state === 'suspended') {
         void this.audioCtx.resume().catch(() => {});
       }
     };
@@ -98,12 +108,18 @@ class AudioKeepAliveEngine {
       if (!this.sourceNode) {
         const sampleRate = this.audioCtx.sampleRate || 44100;
         const buffer = this.audioCtx.createBuffer(1, sampleRate, sampleRate);
+        // Emit a sub-audible 1 Hz sine wave (~-88 dB after gain) rather than strict zeros
+        // so iOS Safari and Chromium Android do not suspend the background AudioContext.
+        const channel = buffer.getChannelData(0);
+        for (let i = 0; i < sampleRate; i++) {
+          channel[i] = Math.sin((2 * Math.PI * i) / sampleRate) * 0.00015;
+        }
         const source = this.audioCtx.createBufferSource();
         source.buffer = buffer;
         source.loop = true;
 
         const gain = this.audioCtx.createGain();
-        gain.gain.value = 0;
+        gain.gain.value = 0.25;
 
         source.connect(gain);
         gain.connect(this.audioCtx.destination);

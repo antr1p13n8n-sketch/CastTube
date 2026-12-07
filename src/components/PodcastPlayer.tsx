@@ -15,9 +15,6 @@ import {
   ExternalLink,
   Sliders,
   Moon,
-  ShieldAlert,
-  ChevronDown,
-  ChevronUp,
   Download,
   Loader2,
   Check,
@@ -395,7 +392,6 @@ export const PodcastPlayer: React.FC<PodcastPlayerProps> = React.memo(({
   isVisible = true,
   downloadState,
   onDownloadAudio,
-  onOpenAudioExtractorSettings,
   backgroundAudioEnabled = false,
   onOpenBackgroundAudioPopup,
   isFloatingSupported = false,
@@ -417,7 +413,6 @@ export const PodcastPlayer: React.FC<PodcastPlayerProps> = React.memo(({
       : 15
   );
   const [isHoveringArt, setIsHoveringArt] = useState(false);
-  const [showMobileTips, setShowMobileTips] = useState(false);
 
   const resolvedEffectiveVolume =
     typeof effectiveVolume === 'number' ? effectiveVolume : volume;
@@ -584,68 +579,6 @@ export const PodcastPlayer: React.FC<PodcastPlayerProps> = React.memo(({
           </motion.button>
         </div>
       </div>
-
-      {/* Helpful frosted info strip when using iframe fallback */}
-      {!usingNativeAudio && nativeAudioStatus !== 'checking' && (
-        <div className="relative z-10 mt-4 rounded-2xl casttube-soft-surface border casttube-accent-border px-3.5 sm:px-4 py-3 text-left">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 text-xs text-slate-800 dark:text-slate-100 leading-relaxed">
-              <Radio className="w-4 h-4 casttube-accent-secondary-text shrink-0 mt-0.5" />
-              <div>
-                <span className="font-bold">Popup Mengambang Otomatis Aktif: </span>
-                {nativeAudioStatus === 'live_stream'
-                  ? 'Siaran Live terhubung ke pemutar popup mengambang sehingga tetap mudah dikontrol sambil membuka halaman lain.'
-                  : 'Pemutaran berjalan mulus melalui pemutar YouTube + Popup Mengambang otomatis tanpa pembatasan.'}
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-auto">
-              {isFloatingSupported && onToggleFloatingPopup && (
-                <button
-                  type="button"
-                  onClick={onToggleFloatingPopup}
-                  className="text-[11px] font-bold px-3 py-1.5 rounded-lg casttube-gradient-btn hover:brightness-110 transition-all whitespace-nowrap cursor-pointer"
-                >
-                  {isFloatingOpen ? 'Popup Aktif' : 'Buka Popup'}
-                </button>
-              )}
-              {nativeAudioStatus !== 'live_stream' && onOpenAudioExtractorSettings && (
-                <button
-                  type="button"
-                  onClick={onOpenAudioExtractorSettings}
-                  className="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-white/85 dark:bg-slate-800/85 casttube-accent-secondary-text border casttube-accent-border hover:bg-white dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  Audio Latar Opsional
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setShowMobileTips(!showMobileTips)}
-                className="flex items-center gap-1 text-[11px] font-bold casttube-accent-secondary-text hover:underline whitespace-nowrap cursor-pointer"
-              >
-                <span>Tips</span>
-                {showMobileTips ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-              </button>
-            </div>
-          </div>
-
-          <AnimatePresence>
-            {showMobileTips && (
-              <motion.div
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                transition={{ duration: 0.18 }}
-                className="overflow-hidden"
-              >
-                <ul className="mt-2.5 pt-2.5 border-t casttube-accent-border space-y-1 text-[11px] text-slate-700 dark:text-slate-200 list-disc pl-4">
-                  <li>Popup mengambang selalu aktif otomatis dan bisa digeser bebas ke seluruh layar saat menjelajah beranda atau membuka aplikasi.</li>
-                  <li>Ingin suara tetap jalan meski layar HP dikunci? Opsional: tambahkan cookie/akun TV melalui tombol <strong>Audio Latar Opsional</strong>.</li>
-                </ul>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
-      )}
 
       {/* Main Content Layout */}
       <div className="relative z-10 grid grid-cols-1 md:grid-cols-12 gap-8 py-8 items-center">

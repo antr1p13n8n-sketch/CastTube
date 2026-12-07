@@ -320,6 +320,7 @@ export default function App() {
   const youTubePlayerRef = useRef<YouTubePlayerHandle | null>(null);
   const autoSwitchedToAudioRef = useRef<boolean>(false);
   const probedAudioIdsRef = useRef<Set<string>>(new Set());
+  const autoRetriedProbeIdsRef = useRef<Set<string>>(new Set());
   const [hasActivatedYouTube, setHasActivatedYouTube] = useState<boolean>(() => Boolean(boot.initialVideo));
   const [subscribingChannelId, setSubscribingChannelId] = useState<string | null>(null);
   const trackHistoryRef = useRef<Video[]>([]);
@@ -406,29 +407,41 @@ export default function App() {
     };
   }, [currentVideo?.id, activeTab, isPlaying, extractorVersion]);
 
-  // Pre-probe next queued track so background audio transitions don't stall waiting for a fresh check
+  // Pre-probe next queued track regardless of Video/Audio mode so background transitions don't stall
   useEffect(() => {
     const nextQueued = queue[0];
-    if (!nextQueued || !isPlaying || !bgAudioSettings.enabled || playerMode !== 'audio') return;
+    if (!nextQueued || !isPlaying || !bgAudioSettings.enabled) return;
     const nextId = nextQueued.id;
     if (probedAudioIdsRef.current.has(nextId)) return;
     probedAudioIdsRef.current.add(nextId);
 
     let cancelled = false;
-    fetch(`/api/youtube/audio-stream?videoId=${encodeURIComponent(nextId)}&check=1`, {
-      cache: 'no-store',
-      headers: {
-        Accept: 'application/json',
-        ...buildExtractorHeaders(),
-      },
-    })
+    const cachedCfg = loadExtractorConfig();
+    const prepareAuth = cachedCfg.cookies
+      ? Promise.resolve()
+      : ensureAutoYouTubeCookies()
+          .then(() => syncExtractorConfigToServer())
+          .catch(() => {});
+
+    prepareAuth
+      .then(() => {
+        if (cancelled) return null;
+        return fetch(`/api/youtube/audio-stream?videoId=${encodeURIComponent(nextId)}&check=1`, {
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+            ...buildExtractorHeaders(),
+          },
+        });
+      })
       .then(async (res) => {
+        if (!res) return null;
         if (!res.ok) return { available: false, status: 'unavailable' };
         const { data } = await parseJsonSafely<{ available?: boolean; status?: string }>(res);
         return data || { available: false, status: 'unavailable' };
       })
       .then((data) => {
-        if (cancelled) {
+        if (cancelled || !data) {
           probedAudioIdsRef.current.delete(nextId);
           return;
         }
@@ -449,7 +462,21 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [queue[0]?.id, isPlaying, bgAudioSettings.enabled, playerMode, extractorVersion]);
+  }, [queue[0]?.id, isPlaying, bgAudioSettings.enabled, extractorVersion]);
+
+  // Automatically re-probe unavailable audio tracks once connectivity returns
+  useEffect(() => {
+    const onReconnect = () => {
+      const vid = currentVideoRef.current;
+      if (!vid) return;
+      if (audioStatusMapRef.current[vid.id] === 'unavailable') {
+        probedAudioIdsRef.current.delete(vid.id);
+        setExtractorVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('online', onReconnect);
+    return () => window.removeEventListener('online', onReconnect);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -1051,12 +1078,9 @@ export default function App() {
         saveLastVideoId(curVid.id);
       }
 
-      const knownStatus = audioStatusMapRef.current[curVid.id];
-      const shouldUnlockNativeAudio =
-        useNativeAudioRef.current || !knownStatus || knownStatus === 'checking';
-      if (shouldUnlockNativeAudio) {
-        nativeAudioRef.current?.unlock();
-      }
+      // Always keep persistent <audio> unlocked on user gesture (stays muted in Video mode)
+      // so automatic Video->Audio handoff on minimize/screen-lock never hits autoplay restrictions.
+      nativeAudioRef.current?.unlock();
 
       if (!useNativeAudioRef.current) {
         const snap = getPlaybackClockSnapshot();
@@ -1114,9 +1138,7 @@ export default function App() {
     (video: Video, mode: PlayerMode = 'video') => {
       const knownStatus = audioStatusMapRef.current[video.id];
       const willUseNative = mode === 'audio' && knownStatus === 'available';
-      if (willUseNative || !knownStatus || knownStatus === 'checking') {
-        nativeAudioRef.current?.unlock();
-      }
+      nativeAudioRef.current?.unlock();
       setHasActivatedYouTube(true);
       autoSwitchedToAudioRef.current = false;
 
@@ -2524,10 +2546,7 @@ export default function App() {
     closeGuardEnabled: bgAudioSettings.enabled,
     onPlay: () => {
       const curVid = currentVideoRef.current;
-      const knownStatus = curVid ? audioStatusMapRef.current[curVid.id] : undefined;
-      if (useNativeAudioRef.current || !knownStatus || knownStatus === 'checking') {
-        nativeAudioRef.current?.unlock();
-      }
+      nativeAudioRef.current?.unlock();
       if (!useNativeAudioRef.current && curVid) {
         const snap = getPlaybackClockSnapshot();
         const resumeSec = snap.videoId === curVid.id ? snap.currentTime : 0;
@@ -2558,12 +2577,22 @@ export default function App() {
     onSkipBack: handleSkipBack,
     onSkipForward: handleSkipForward,
     onVisibilityHiddenWhilePlaying: () => {
+      const curVid = currentVideoRef.current;
       if (
         bgAudioSettingsRef.current.enabled &&
         bgAudioSettingsRef.current.autoSwitchOnMinimize &&
         playerModeRef.current === 'video'
       ) {
-        ensureAudioModeForPopup(currentVideoRef.current, true);
+        ensureAudioModeForPopup(curVid, true);
+      }
+      if (
+        curVid &&
+        audioStatusMapRef.current[curVid.id] === 'unavailable' &&
+        !autoRetriedProbeIdsRef.current.has(curVid.id)
+      ) {
+        autoRetriedProbeIdsRef.current.add(curVid.id);
+        probedAudioIdsRef.current.delete(curVid.id);
+        setExtractorVersion((v) => v + 1);
       }
     },
     onVisibilityVisible: () => {
@@ -2593,6 +2622,15 @@ export default function App() {
   const handleYouTubeStateChange = useCallback(
     (playing: boolean) => {
       if (useNativeAudio) return;
+      if (
+        !playing &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden' &&
+        currentVideoRef.current &&
+        audioStatusMapRef.current[currentVideoRef.current.id] === 'checking'
+      ) {
+        return;
+      }
       const wasPlaying = isPlayingRef.current;
       setIsPlaying(playing);
       if (
@@ -2617,7 +2655,11 @@ export default function App() {
     if (currentVideoIdRef.current) {
       handleMarkAsPlayed(currentVideoIdRef.current);
     }
-    handleNextTrack();
+    if (queueRef.current.length > 0) {
+      handleNextTrack();
+    } else {
+      setIsPlaying(false);
+    }
   }, [handleMarkAsPlayed, handleNextTrack, useNativeAudio]);
 
   const handleNativeTimeUpdate = useCallback(
@@ -2637,7 +2679,11 @@ export default function App() {
     if (currentVideoIdRef.current) {
       handleMarkAsPlayed(currentVideoIdRef.current);
     }
-    handleNextTrack();
+    if (queueRef.current.length > 0) {
+      handleNextTrack();
+    } else {
+      setIsPlaying(false);
+    }
   }, [handleMarkAsPlayed, handleNextTrack]);
 
   const handleNativeFallbackNeeded = useCallback(
@@ -3833,8 +3879,7 @@ export default function App() {
           currentVideo &&
             bgAudioSettings.enabled &&
             isPlaying &&
-            !useNativeAudio &&
-            currentAudioStatus === 'checking'
+            !useNativeAudio
         )}
         currentVideo={currentVideo}
         isPlaying={isPlaying}

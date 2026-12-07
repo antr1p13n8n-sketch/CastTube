@@ -1544,6 +1544,10 @@ export async function generateAutoYouTubeCookies(): Promise<{
 let cachedAutoGuestCookies: { cookies: string; visitorData?: string; expiresAt: number } | null = null;
 let pendingAutoGuestCookiePromise: Promise<{ cookies: string; visitorData?: string }> | null = null;
 
+function invalidateAutoYouTubeCookies(): void {
+  cachedAutoGuestCookies = null;
+}
+
 async function getCachedAutoYouTubeCookies(): Promise<{ cookies: string; visitorData?: string }> {
   if (cachedAutoGuestCookies && cachedAutoGuestCookies.expiresAt > Date.now()) {
     return {
@@ -1658,9 +1662,46 @@ export function extractAuthFromRequest(
 
 let cachedInnertubeBase: { yt: Innertube; expiresAt: number } | null = null;
 let pendingInnertubeBasePromise: Promise<Innertube> | null = null;
+let youtubeJsConfigured = false;
 
 async function loadInnertubeClass() {
   const mod = await import('youtubei.js');
+  if (!youtubeJsConfigured) {
+    youtubeJsConfigured = true;
+    try {
+      mod.Log?.setLevel?.(mod.Log.Level.ERROR);
+    } catch {
+      // ignore if Log level setup is unavailable
+    }
+    try {
+      mod.Parser?.setParserErrorHandler?.(() => {
+        // Ignore InnerTube parser schema drift / unknown YTNode JIT warnings
+      });
+    } catch {
+      // ignore if Parser error handler setup is unavailable
+    }
+    try {
+      if (mod.Parser && mod.Helpers?.YTNode && !mod.Parser.hasParser?.('PlayerErrorCommand')) {
+        const BaseYTNode = mod.Helpers.YTNode;
+        class PlayerErrorCommand extends BaseYTNode {
+          static readonly type = 'PlayerErrorCommand';
+          constructor(data?: Record<string, unknown>) {
+            super();
+            if (data && typeof data === 'object') {
+              for (const [key, value] of Object.entries(data)) {
+                if (key !== 'type') {
+                  Reflect.set(this, key, value);
+                }
+              }
+            }
+          }
+        }
+        mod.Parser.addRuntimeParser('PlayerErrorCommand', PlayerErrorCommand as never);
+      }
+    } catch {
+      // ignore if runtime parser registration fails
+    }
+  }
   return mod.Innertube;
 }
 
@@ -2189,6 +2230,7 @@ async function tryExternalExtractor(
 ): Promise<ResolvedAudioStream | null> {
   const candidates = [
     customExtractorUrl,
+    process.env.YT_EXTRACTOR_URL,
     process.env.COBALT_API_URL,
     process.env.PIPED_API_URL,
     process.env.INVIDIOUS_API_URL,
@@ -2271,7 +2313,7 @@ async function resolveViaYouTubeJs(
       ? ['TV', 'TV_EMBEDDED', 'ANDROID_VR', 'IOS', 'WEB']
       : hasLoggedInCookies
       ? ['MWEB', 'WEB', 'TV', 'TV_EMBEDDED', 'IOS', 'ANDROID_VR']
-      : ['TV_EMBEDDED', 'WEB_EMBEDDED', 'ANDROID_VR', 'IOS', 'MWEB', 'WEB'];
+      : ['TV_EMBEDDED', 'WEB_EMBEDDED', 'ANDROID_VR', 'IOS', 'TV', 'MWEB', 'WEB'];
 
     for (const client of clientsToTry) {
       try {
@@ -2381,12 +2423,14 @@ export async function resolveAudioStreamInfo(
   let effectiveCookies =
     normalizeYouTubeCookies(authConfig?.cookies) ||
     normalizeYouTubeCookies(process.env.YOUTUBE_COOKIES);
+  let usedAutoGuestCookies = false;
   let guestVisitorData: string | undefined;
   if (!effectiveCookies && !authConfig?.oauthTokens) {
     try {
       const autoGuest = await getCachedAutoYouTubeCookies();
       if (autoGuest.cookies) {
         effectiveCookies = autoGuest.cookies;
+        usedAutoGuestCookies = true;
       }
       if (autoGuest.visitorData) {
         guestVisitorData = autoGuest.visitorData;
@@ -2620,6 +2664,9 @@ export async function resolveAudioStreamInfo(
 
     // 4. BotGuard PoToken + signatureCipher deciphering via youtubei.js
     if (detectedStatus !== 'live_stream') {
+      if (!hasRealUserAuth && usedAutoGuestCookies && detectedStatus === 'login_required') {
+        invalidateAutoYouTubeCookies();
+      }
       const bgSession = await getOrCreateBotGuardSession();
       let contentPoToken = bgSession?.poToken;
       if (bgSession?.minter) {
@@ -2629,8 +2676,9 @@ export async function resolveAudioStreamInfo(
           // fallback to session poToken
         }
       }
+      const initialYtCookies = detectedStatus === 'login_required' ? undefined : effectiveAuth.cookies;
       const ytRes = await resolveViaYouTubeJs(videoId, {
-        cookies: detectedStatus === 'login_required' ? undefined : effectiveAuth.cookies,
+        cookies: initialYtCookies,
         poToken: contentPoToken,
         visitorData: bgSession?.visitorData,
         media: mediaType,
@@ -2638,12 +2686,28 @@ export async function resolveAudioStreamInfo(
       if (ytRes.stream) {
         return cacheAndReturn(
           { stream: ytRes.stream, status: 'available', refreshedOAuth },
-          25 * 60 * 1000
+          30 * 60 * 1000
         );
       }
       if (ytRes.status !== 'unavailable' && ytRes.status !== 'available') {
         detectedStatus = ytRes.status;
         detectedReason = ytRes.reason || detectedReason;
+      }
+
+      // Retry cleanly without guest cookies if initial guest-cookie BotGuard resolution failed
+      if (!hasRealUserAuth && initialYtCookies && detectedStatus !== 'live_stream') {
+        const cleanYtRes = await resolveViaYouTubeJs(videoId, {
+          cookies: undefined,
+          poToken: contentPoToken,
+          visitorData: bgSession?.visitorData,
+          media: mediaType,
+        });
+        if (cleanYtRes.stream) {
+          return cacheAndReturn(
+            { stream: cleanYtRes.stream, status: 'available', refreshedOAuth },
+            30 * 60 * 1000
+          );
+        }
       }
     }
 
@@ -2665,7 +2729,7 @@ export async function resolveAudioStreamInfo(
         reason: detectedReason,
         refreshedOAuth,
       },
-      2 * 60 * 1000
+      45 * 1000
     );
   })().finally(() => {
     pendingAudioResolutions.delete(cacheKey);
