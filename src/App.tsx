@@ -309,9 +309,7 @@ export default function App() {
   const [playbackRate, setPlaybackRate] = useState<number>(1.0);
   const [volume, setVolume] = useState<number>(85);
   const [isMuted, setIsMuted] = useState<boolean>(false);
-  const [queue, setQueue] = useState<Video[]>(() =>
-    boot.videos.length > 1 ? boot.videos.slice(1, 6) : []
-  );
+  const [queue, setQueue] = useState<Video[]>([]);
   const queueRef = useRef<Video[]>(queue);
   queueRef.current = queue;
   const [seekCommand, setSeekCommand] = useState<number | null>(null);
