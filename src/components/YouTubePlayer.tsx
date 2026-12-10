@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useCallback, useState, forwardRef, useImperat
 import { AlertCircle, ExternalLink, RefreshCw, ShieldCheck, Globe } from 'lucide-react';
 import { PlayerMode, Video } from '../types';
 import { getPlaybackClockSnapshot } from '../utils/playbackClock';
+import { audioKeepAlive } from '../utils/audioKeepAlive';
 
 declare global {
   interface Window {
@@ -64,6 +65,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
   const verifyPauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const intendedPlayingRef = useRef<boolean>(isPlaying);
   const hiddenResumeCountRef = useRef<number>(0);
+  const lastPlayNudgeAtRef = useRef<number>(0);
   const initialSeekSecondsRef = useRef<number>(initialSeekSeconds);
   const isPlayingRef = useRef<boolean>(isPlaying);
   const currentVideoRef = useRef<Video | null>(currentVideo);
@@ -295,39 +297,28 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
               startTimePolling();
             } else if (event.data === 2) {
               // When minimized/backgrounded, OS audio focus handoff often fires transient pause events.
-              // Perform progressive recovery retries before conceding paused state.
+              // Keep intendedPlaying active and recover automatically without killing global isPlaying / keepAlive.
               if (
                 typeof document !== 'undefined' &&
                 document.visibilityState === 'hidden' &&
-                intendedPlayingRef.current &&
-                hiddenResumeCountRef.current < 4
+                intendedPlayingRef.current
               ) {
-                hiddenResumeCountRef.current += 1;
-                const retryDelay = hiddenResumeCountRef.current === 1 ? 120 : 420;
-                setTimeout(() => {
-                  if (!intendedPlayingRef.current || !playerRef.current) return;
-                  try {
-                    const st = playerRef.current.getPlayerState?.();
-                    if (st !== 1 && st !== 3) {
-                      playerRef.current.playVideo?.();
+                if (hiddenResumeCountRef.current < 16) {
+                  hiddenResumeCountRef.current += 1;
+                  const retryDelay = hiddenResumeCountRef.current === 1 ? 100 : 380;
+                  setTimeout(() => {
+                    if (!intendedPlayingRef.current || !playerRef.current) return;
+                    try {
+                      const st = playerRef.current.getPlayerState?.();
+                      if (st !== 1 && st !== 3) {
+                        lastPlayNudgeAtRef.current = Date.now();
+                        playerRef.current.playVideo?.();
+                      }
+                    } catch {
+                      // ignore
                     }
-                  } catch {
-                    // ignore
-                  }
-                }, retryDelay);
-                if (verifyPauseTimerRef.current) clearTimeout(verifyPauseTimerRef.current);
-                verifyPauseTimerRef.current = setTimeout(() => {
-                  try {
-                    const state = playerRef.current?.getPlayerState?.();
-                    if (intendedPlayingRef.current && state !== 1 && state !== 3) {
-                      onStateChangeRef.current(false);
-                      stopTimePolling();
-                    }
-                  } catch {
-                    onStateChangeRef.current(false);
-                    stopTimePolling();
-                  }
-                }, 2400);
+                  }, retryDelay);
+                }
                 return;
               }
               onStateChangeRef.current(false);
@@ -460,7 +451,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     }
   }, [currentVideo?.id, startTimePolling]);
 
-  // Multi-stage background continuity & resume recovery for mobile/desktop minimize transitions
+  // Multi-stage background continuity & Worker-backed recovery for mobile/desktop minimize transitions
   useEffect(() => {
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     const clearAllTimers = () => {
@@ -475,6 +466,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       try {
         const state = playerRef.current.getPlayerState?.();
         if (state !== 1 && state !== 3) {
+          lastPlayNudgeAtRef.current = Date.now();
           playerRef.current.playVideo?.();
         }
       } catch {
@@ -488,6 +480,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         hiddenResumeCountRef.current = 0;
         if (intendedPlayingRef.current) {
           ensurePlayingNow();
+          startTimePolling();
         }
         return;
       }
@@ -498,44 +491,56 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         playerRef.current &&
         isReadyRef.current
       ) {
-        for (const delayMs of [120, 480, 1100]) {
+        for (const delayMs of [90, 320, 850, 1800]) {
           timers.push(
             setTimeout(() => {
               if (document.visibilityState !== 'hidden' || !intendedPlayingRef.current) return;
-              if (hiddenResumeCountRef.current < 4) {
+              if (hiddenResumeCountRef.current < 16) {
                 hiddenResumeCountRef.current += 1;
                 ensurePlayingNow();
               }
             }, delayMs)
           );
         }
-
-        timers.push(
-          setTimeout(() => {
-            try {
-              const state = playerRef.current?.getPlayerState?.();
-              if (intendedPlayingRef.current && state !== 1 && state !== 3) {
-                onStateChangeRef.current(false);
-                stopTimePolling();
-              }
-            } catch {
-              // ignore
-            }
-          }, 2600)
-        );
       }
     };
+
+    const unsubWorkerBeat = audioKeepAlive.subscribeHeartbeat(() => {
+      if (!intendedPlayingRef.current || !playerRef.current || !isReadyRef.current) return;
+      try {
+        const cur = playerRef.current.getCurrentTime?.() || 0;
+        const dur = playerRef.current.getDuration?.() || 0;
+        if (cur > 0 || dur > 0) {
+          onTimeUpdateRef.current(cur, dur);
+        }
+        if (document.visibilityState === 'hidden') {
+          const state = playerRef.current.getPlayerState?.();
+          if (
+            state !== 1 &&
+            state !== 3 &&
+            hiddenResumeCountRef.current < 16 &&
+            Date.now() - lastPlayNudgeAtRef.current >= 1600
+          ) {
+            hiddenResumeCountRef.current += 1;
+            ensurePlayingNow();
+          }
+        }
+      } catch {
+        // ignore
+      }
+    });
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pageshow', ensurePlayingNow);
     return () => {
       clearAllTimers();
+      unsubWorkerBeat();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pageshow', ensurePlayingNow);
     };
-  }, [stopTimePolling]);
+  }, [startTimePolling]);
 
-  // Handle play / pause toggle (and verify mobile autoplay didn't silently stay unstarted/cued)
+  // Handle play / pause toggle (and verify mobile autoplay didn't silently stay unstarted/cued when visible)
   useEffect(() => {
     if (!playerRef.current || !isReadyRef.current) return;
     let autoplayCheckTimer: ReturnType<typeof setTimeout> | null = null;
@@ -548,6 +553,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         }
         startTimePolling();
         autoplayCheckTimer = setTimeout(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
           try {
             const state = playerRef.current?.getPlayerState?.();
             // Still unstarted (-1) or cued (5) -> mobile browser blocked programmatic iframe autoplay

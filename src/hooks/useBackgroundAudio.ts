@@ -146,14 +146,15 @@ export function useBackgroundAudio({
         if (
           typeof navigator.mediaSession.setPositionState === 'function' &&
           snap.duration > 0 &&
-          Number.isFinite(snap.duration) &&
-          snap.currentTime >= 0 &&
-          snap.currentTime <= snap.duration
+          Number.isFinite(snap.duration)
         ) {
+          const safePos = Number.isFinite(snap.currentTime)
+            ? Math.min(snap.duration, Math.max(0, snap.currentTime))
+            : 0;
           navigator.mediaSession.setPositionState({
             duration: snap.duration,
             playbackRate: playbackRateRef.current || 1,
-            position: Math.min(snap.duration, Math.max(0, snap.currentTime)),
+            position: safePos,
           });
         }
       } catch {
@@ -165,21 +166,27 @@ export function useBackgroundAudio({
     let lastSyncMs = Date.now();
     const unsubClock = subscribePlaybackClock(() => {
       const now = Date.now();
-      if (now - lastSyncMs >= 2000) {
+      if (now - lastSyncMs >= 1800) {
         lastSyncMs = now;
         pushPosition();
       }
     });
     const unsubBeat = audioKeepAlive.subscribeHeartbeat(() => {
       const now = Date.now();
-      if (now - lastSyncMs >= 2000) {
+      if (now - lastSyncMs >= 1800) {
         lastSyncMs = now;
         pushPosition();
       }
     });
+    const syncOnVisibility = () => {
+      lastSyncMs = Date.now();
+      pushPosition();
+    };
+    document.addEventListener('visibilitychange', syncOnVisibility);
     return () => {
       unsubClock();
       unsubBeat();
+      document.removeEventListener('visibilitychange', syncOnVisibility);
     };
   }, [isPlaying, playbackRate, currentVideo?.id]);
 

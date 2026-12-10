@@ -25,21 +25,36 @@ class AudioKeepAliveEngine {
   private broadcastChannel: BroadcastChannel | null = null;
   private visibilityBound = false;
 
+  private attachAudioContextWatchdog(ctx: AudioContext) {
+    try {
+      ctx.onstatechange = () => {
+        if (!this.isActive) return;
+        const state = ctx.state as string;
+        if (state === 'suspended' || state === 'interrupted') {
+          void ctx.resume().catch(() => {});
+        }
+      };
+    } catch {
+      // ignore if onstatechange unsupported
+    }
+  }
+
   private ensureVisibilityHook() {
     if (this.visibilityBound || typeof document === 'undefined') return;
     this.visibilityBound = true;
     const onRestore = () => {
       if (!this.isActive) return;
       if (document.visibilityState === 'hidden') {
-        if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        if (this.audioCtx && (this.audioCtx.state as string) !== 'running') {
           void this.audioCtx.resume().catch(() => {});
         }
+        this.startWebLock();
         this.emitTick();
         return;
       }
       if (!this.sourceNode) {
         this.startSilentAudioGraph();
-      } else if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      } else if (this.audioCtx && (this.audioCtx.state as string) !== 'running') {
         void this.audioCtx.resume().catch(() => {});
       }
     };
@@ -102,7 +117,8 @@ class AudioKeepAliveEngine {
       if (!this.audioCtx) {
         this.audioCtx = new AudioCtx();
       }
-      if (this.audioCtx.state === 'suspended') {
+      this.attachAudioContextWatchdog(this.audioCtx);
+      if ((this.audioCtx.state as string) !== 'running') {
         void this.audioCtx.resume().catch(() => {});
       }
       if (!this.sourceNode) {
@@ -134,6 +150,13 @@ class AudioKeepAliveEngine {
   }
 
   private stopSilentAudioGraph() {
+    if (this.audioCtx) {
+      try {
+        this.audioCtx.onstatechange = null;
+      } catch {
+        // ignore
+      }
+    }
     if (this.sourceNode) {
       try {
         this.sourceNode.stop();
@@ -154,6 +177,14 @@ class AudioKeepAliveEngine {
   }
 
   private emitTick = () => {
+    if (this.isActive) {
+      if (this.audioCtx && (this.audioCtx.state as string) !== 'running') {
+        void this.audioCtx.resume().catch(() => {});
+      }
+      if (!this.lockRelease) {
+        this.startWebLock();
+      }
+    }
     this.tickListeners.forEach((cb) => {
       try {
         cb();

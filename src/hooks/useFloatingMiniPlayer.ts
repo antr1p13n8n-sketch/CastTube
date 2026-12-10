@@ -3,6 +3,7 @@ import { Video } from '../types';
 import { formatTime } from '../utils/format';
 import { getPlaybackClockSnapshot, subscribePlaybackClock } from '../utils/playbackClock';
 import { getActiveCssThemeColors, THEME_COLORS_CHANGED_EVENT } from '../utils/themeColors';
+import { audioKeepAlive } from '../utils/audioKeepAlive';
 
 interface DocumentPictureInPictureAPI {
   requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
@@ -132,6 +133,7 @@ export function useFloatingMiniPlayer({
   const lastAutoTriggerAtRef = useRef(0);
   const exitingOsPipRef = useRef(false);
   const osPipPauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastVisibilityChangeAtRef = useRef(0);
 
   const propsRef = useRef({
     currentVideo,
@@ -541,6 +543,7 @@ export function useFloatingMiniPlayer({
 
     drawAudioPipFrame();
 
+    let unsubBeat: (() => void) | null = null;
     if (mode === 'video') {
       syncingVideoPipRef.current = true;
       try {
@@ -557,6 +560,7 @@ export function useFloatingMiniPlayer({
 
       if (isPlaying) {
         vp.drawInterval = setInterval(drawAudioPipFrame, 160);
+        unsubBeat = audioKeepAlive.subscribeHeartbeat(drawAudioPipFrame);
       }
     } else if (isPlaying && currentVideo && autoPopupOnMinimize) {
       // Keep the muted canvas stream warm with decoded frames on mobile Chrome / iOS Safari
@@ -565,11 +569,15 @@ export function useFloatingMiniPlayer({
         void vp.videoEl.play().catch(() => {});
       }
       vp.primedInterval = setInterval(drawAudioPipFrame, 500);
+      unsubBeat = audioKeepAlive.subscribeHeartbeat(drawAudioPipFrame);
     } else if (!isPlaying && !vp.videoEl.paused) {
       vp.videoEl.pause();
     }
 
     return () => {
+      if (unsubBeat) {
+        unsubBeat();
+      }
       if (vp.drawInterval) {
         clearInterval(vp.drawInterval);
         vp.drawInterval = null;
@@ -986,18 +994,23 @@ export function useFloatingMiniPlayer({
                 clearTimeout(osPipPauseTimerRef.current);
                 osPipPauseTimerRef.current = null;
               }
+              // Ignore OS video decoder pauses fired right around visibility/screen-lock transitions or PiP exit
+              if (Date.now() - lastVisibilityChangeAtRef.current < 1800) {
+                return;
+              }
               // Defer briefly because Android Chrome & iOS Safari emit `pause` right before `leavepictureinpicture`
               // when closing the PiP popup window; audio must continue uninterrupted when PiP is closed.
               osPipPauseTimerRef.current = setTimeout(() => {
                 osPipPauseTimerRef.current = null;
                 if (exitingOsPipRef.current || syncingVideoPipRef.current) return;
+                if (Date.now() - lastVisibilityChangeAtRef.current < 1800) return;
                 const stillInPip =
                   (typeof document !== 'undefined' && document.pictureInPictureElement === videoEl) ||
                   videoEl.webkitPresentationMode === 'picture-in-picture';
                 if (stillInPip && videoEl.paused && propsRef.current.isPlaying) {
                   propsRef.current.onPlayPause();
                 }
-              }, 240);
+              }, 260);
             };
             videoEl.addEventListener('leavepictureinpicture', onLeavePip);
             videoEl.addEventListener('webkitpresentationmodechanged', onWebkitMode);
@@ -1206,29 +1219,19 @@ export function useFloatingMiniPlayer({
 
       if (isOpenRef.current) {
         wasHiddenSinceOpenRef.current = true;
-        // Promote in-app popup to native OS PiP when minimizing/switching apps on phone
-        if (
-          modeRef.current === 'inapp' &&
-          canOpenOsPip &&
-          Date.now() - lastAutoTriggerAtRef.current > 350
-        ) {
-          lastAutoTriggerAtRef.current = Date.now();
-          void openOsPipWindow({ silent: true });
-        }
         return;
       }
 
       if (Date.now() - lastAutoTriggerAtRef.current > 250) {
         lastAutoTriggerAtRef.current = Date.now();
-        if (canOpenOsPip) {
-          void openOsPipWindow({ silent: true });
-        } else {
-          void openPopup({ silent: true });
-        }
+        // Keep in-app popup open automatically on minimize without invoking gesture-gated OS PiP
+        // (Chromium/Safari OS Auto-PiP uses mediaSession 'enterpictureinpicture' above when authorized).
+        void openPopup({ silent: true });
       }
     };
 
     const handleVisibility = () => {
+      lastVisibilityChangeAtRef.current = Date.now();
       if (document.visibilityState === 'hidden') {
         triggerMinimizePopup();
       } else if (
@@ -1247,7 +1250,7 @@ export function useFloatingMiniPlayer({
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('pagehide', triggerMinimizePopup);
     };
-  }, [canOpenOsPip, openOsPipWindow, openPopup, cleanupResources]);
+  }, [openPopup, cleanupResources]);
 
   return {
     isSupported,

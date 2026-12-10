@@ -69,6 +69,7 @@ export interface NativeAudioHandle {
 interface NativeAudioPlayerProps {
   active: boolean;
   keepAlivePrimed?: boolean;
+  directStreamUrl?: string | null;
   currentVideo: Video | null;
   isPlaying: boolean;
   playbackRate: number;
@@ -94,6 +95,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     {
       active,
       keepAlivePrimed = false,
+      directStreamUrl = null,
       currentVideo,
       isPlaying,
       playbackRate,
@@ -110,7 +112,6 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     ref
   ) {
     const audioRef = useRef<HTMLAudioElement | null>(null);
-    const audioCtxRef = useRef<AudioContext | null>(null);
     const [retryAttempt, setRetryAttempt] = useState(0);
     const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const switchGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -123,6 +124,9 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     const latestPosRef = useRef<number>(initialSeekSeconds || 0);
     const consecutiveErrorsRef = useRef<number>(0);
     const lastHealthyPlaybackAtRef = useRef<number>(0);
+    const waitingForReconnectRef = useRef<boolean>(false);
+    const lastObservedTimeRef = useRef<number>(0);
+    const lastAdvanceAtRef = useRef<number>(0);
 
     const activeRef = useRef(active);
     activeRef.current = active;
@@ -156,11 +160,17 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
     onFallbackNeededRef.current = onFallbackNeeded;
 
     const silentUrl = getSilentKeepAliveWavUrl();
-    const streamUrl =
-      active && currentVideo
+    const proxyStreamUrl =
+      currentVideo
         ? `/api/youtube/audio-stream?videoId=${encodeURIComponent(currentVideo.id)}${
             retryAttempt > 0 ? `&r=${retryAttempt}` : ''
           }`
+        : undefined;
+    const streamUrl =
+      active && currentVideo
+        ? retryAttempt === 0 && directStreamUrl
+          ? directStreamUrl
+          : proxyStreamUrl
         : keepAlivePrimed && currentVideo
         ? silentUrl
         : undefined;
@@ -182,21 +192,6 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       unlock() {
         audioKeepAlive.unlockFromGesture();
         const audio = audioRef.current;
-        try {
-          const AudioCtx =
-            window.AudioContext ||
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-          if (AudioCtx) {
-            if (!audioCtxRef.current) {
-              audioCtxRef.current = new AudioCtx();
-            }
-            if (audioCtxRef.current.state === 'suspended') {
-              void audioCtxRef.current.resume().catch(() => {});
-            }
-          }
-        } catch {
-          // ignore AudioContext unavailable
-        }
         if (!audio) return;
         try {
           audio.muted = !activeRef.current || isMutedRef.current;
@@ -304,6 +299,11 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       if (!activeRef.current || !videoIdRef.current) return;
       const failedVidId = videoIdRef.current;
 
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        waitingForReconnectRef.current = true;
+        return;
+      }
+
       fetch(`/api/youtube/audio-stream?videoId=${encodeURIComponent(failedVidId)}&check=1`, {
         cache: 'no-store',
         headers: {
@@ -318,14 +318,10 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         })
         .then((data) => {
           if (videoIdRef.current !== failedVidId || !activeRef.current) return;
-          if (
-            data?.available &&
-            typeof navigator !== 'undefined' &&
-            navigator.onLine &&
-            consecutiveErrorsRef.current < 6
-          ) {
+          if (data?.available && consecutiveErrorsRef.current < 8) {
+            waitingForReconnectRef.current = false;
             consecutiveErrorsRef.current += 1;
-            const backoffMs = Math.min(4000, 600 * consecutiveErrorsRef.current);
+            const backoffMs = Math.min(5000, 600 * consecutiveErrorsRef.current);
             if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
             appliedInitialSeekForIdRef.current = null;
             retryTimerRef.current = setTimeout(() => {
@@ -340,7 +336,17 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           onFallbackNeededRef.current(nextStatus);
         })
         .catch(() => {
-          if (videoIdRef.current === failedVidId && activeRef.current) {
+          if (videoIdRef.current !== failedVidId || !activeRef.current) return;
+          if (consecutiveErrorsRef.current < 5) {
+            consecutiveErrorsRef.current += 1;
+            waitingForReconnectRef.current = true;
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = setTimeout(() => {
+              waitingForReconnectRef.current = false;
+              appliedInitialSeekForIdRef.current = null;
+              setRetryAttempt((prev) => prev + 1);
+            }, 2500);
+          } else {
             onFallbackNeededRef.current('unavailable');
           }
         });
@@ -366,11 +372,49 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       }, 12000);
     }, [clearStallWatchdog, handleStreamFailure]);
 
+    const handlePlayError = useCallback(
+      (err: unknown) => {
+        const name = (err as { name?: string })?.name;
+        if (name === 'NotSupportedError') {
+          handleStreamFailure();
+          return;
+        }
+        if (name === 'NotAllowedError') {
+          if (
+            typeof document !== 'undefined' &&
+            document.visibilityState === 'hidden' &&
+            intendedPlayingRef.current
+          ) {
+            const retryTimer = setTimeout(() => {
+              const audio = audioRef.current;
+              if (
+                audio &&
+                activeRef.current &&
+                intendedPlayingRef.current &&
+                audio.paused &&
+                !audio.ended
+              ) {
+                audio.muted = isMutedRef.current;
+                void audio.play().catch(() => {});
+              }
+            }, 420);
+            recoveryTimersRef.current.push(retryTimer);
+            return;
+          }
+          onStateChangeRef.current(false);
+        }
+      },
+      [handleStreamFailure]
+    );
+
     // Reset track-specific state when video changes
     useEffect(() => {
       setRetryAttempt(0);
       consecutiveErrorsRef.current = 0;
+      waitingForReconnectRef.current = false;
       lastHealthyPlaybackAtRef.current = 0;
+      lastObservedTimeRef.current = 0;
+      lastAdvanceAtRef.current = 0;
       appliedInitialSeekForIdRef.current = null;
       latestPosRef.current = initialSeekSeconds || 0;
       clearStallWatchdog();
@@ -431,26 +475,21 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       isSwitchingSrcRef.current = true;
       switchGuardTimerRef.current = setTimeout(() => {
         isSwitchingSrcRef.current = false;
-      }, 4500);
+      }, 14000);
 
       if (streamUrl && prevUrl !== streamUrl) {
         if (audio.getAttribute('src') !== streamUrl) {
           audio.src = streamUrl;
         }
-        try {
-          audio.load();
-        } catch {
-          // ignore load errors
+        if (retryAttempt > 0) {
+          try {
+            audio.load();
+          } catch {
+            // ignore load errors
+          }
         }
         if (isPlayingRef.current) {
-          void audio.play().catch((err: unknown) => {
-            const name = (err as { name?: string })?.name;
-            if (name === 'NotAllowedError') {
-              onStateChangeRef.current(false);
-            } else if (name === 'NotSupportedError') {
-              handleStreamFailure();
-            }
-          });
+          void audio.play().catch(handlePlayError);
         }
       }
 
@@ -460,7 +499,14 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           switchGuardTimerRef.current = null;
         }
       };
-    }, [active, keepAlivePrimed, streamUrl, clearHiddenPauseRecovery, handleStreamFailure]);
+    }, [
+      active,
+      keepAlivePrimed,
+      streamUrl,
+      retryAttempt,
+      clearHiddenPauseRecovery,
+      handlePlayError,
+    ]);
 
     // Sync play / pause state cleanly
     useEffect(() => {
@@ -468,15 +514,9 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       if (!audio || !active || !currentVideo) return;
 
       if (isPlaying) {
+        lastAdvanceAtRef.current = Date.now();
         if (audio.paused) {
-          audio.play().catch((err: unknown) => {
-            const name = (err as { name?: string })?.name;
-            if (name === 'NotAllowedError') {
-              onStateChangeRef.current(false);
-            } else if (name === 'NotSupportedError') {
-              handleStreamFailure();
-            }
-          });
+          audio.play().catch(handlePlayError);
         }
       } else {
         isSwitchingSrcRef.current = false;
@@ -485,7 +525,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           audio.pause();
         }
       }
-    }, [active, isPlaying, currentVideo?.id, retryAttempt, handleStreamFailure, clearHiddenPauseRecovery]);
+    }, [active, isPlaying, currentVideo?.id, retryAttempt, handlePlayError, clearHiddenPauseRecovery]);
 
     // Sync volume & mute (force muted whenever keep-alive is running in the background of Video mode)
     useEffect(() => {
@@ -529,7 +569,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         const audio = audioRef.current;
         if (!audio || !activeRef.current || !intendedPlayingRef.current || audio.ended) return;
 
-        for (const delay of [90, 360]) {
+        for (const delay of [80, 280, 750, 1600]) {
           const timer = setTimeout(() => {
             const el = audioRef.current;
             if (
@@ -550,6 +590,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
 
       const tryRecoverNetworkDrop = () => {
         const audio = audioRef.current;
+        waitingForReconnectRef.current = false;
         if (
           audio &&
           activeRef.current &&
@@ -563,15 +604,51 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         }
       };
 
+      const unsubWorker = audioKeepAlive.subscribeHeartbeat(() => {
+        const audio = audioRef.current;
+        if (!audio || !activeRef.current || !intendedPlayingRef.current || audio.ended) return;
+
+        if (waitingForReconnectRef.current && (typeof navigator === 'undefined' || navigator.onLine)) {
+          waitingForReconnectRef.current = false;
+          appliedInitialSeekForIdRef.current = null;
+          setRetryAttempt((prev) => prev + 1);
+          return;
+        }
+
+        if (isSwitchingSrcRef.current) return;
+
+        if (document.visibilityState === 'hidden' && audio.paused) {
+          audio.muted = isMutedRef.current;
+          void audio.play().catch(() => {});
+          return;
+        }
+
+        if (!audio.paused) {
+          const cur = audio.currentTime || 0;
+          if (Math.abs(cur - lastObservedTimeRef.current) > 0.05) {
+            lastObservedTimeRef.current = cur;
+            lastAdvanceAtRef.current = Date.now();
+          } else {
+            if (lastAdvanceAtRef.current === 0) {
+              lastAdvanceAtRef.current = Date.now();
+            } else if (Date.now() - lastAdvanceAtRef.current >= 9500) {
+              lastAdvanceAtRef.current = Date.now();
+              handleStreamFailure();
+            }
+          }
+        }
+      });
+
       document.addEventListener('visibilitychange', handleVisibilityRecover);
       window.addEventListener('online', tryRecoverNetworkDrop);
       window.addEventListener('pageshow', tryRecoverNetworkDrop);
       return () => {
+        unsubWorker();
         document.removeEventListener('visibilitychange', handleVisibilityRecover);
         window.removeEventListener('online', tryRecoverNetworkDrop);
         window.removeEventListener('pageshow', tryRecoverNetworkDrop);
       };
-    }, []);
+    }, [handleStreamFailure]);
 
     // Cleanup timers on unmount
     useEffect(() => {
@@ -587,7 +664,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
       <audio
         ref={audioRef}
         src={streamUrl}
-        preload={active ? 'auto' : 'none'}
+        preload={active || keepAlivePrimed ? 'auto' : 'none'}
         playsInline
         x-webkit-airplay="allow"
         onLoadedMetadata={(e) => {
@@ -598,14 +675,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
             onTimeUpdateRef.current(audio.currentTime || 0, audio.duration);
           }
           if (isPlayingRef.current && audio.paused) {
-            audio.play().catch((err: unknown) => {
-              const name = (err as { name?: string })?.name;
-              if (name === 'NotAllowedError') {
-                onStateChangeRef.current(false);
-              } else if (name === 'NotSupportedError') {
-                handleStreamFailure();
-              }
-            });
+            audio.play().catch(handlePlayError);
           }
         }}
         onCanPlay={(e) => {
@@ -613,12 +683,17 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           const audio = e.currentTarget;
           applyInitialSetup(audio);
           if (isPlayingRef.current && audio.paused) {
-            audio.play().catch(() => {});
+            audio.play().catch(handlePlayError);
           }
         }}
         onPlaying={() => {
           isSwitchingSrcRef.current = false;
+          if (switchGuardTimerRef.current) {
+            clearTimeout(switchGuardTimerRef.current);
+            switchGuardTimerRef.current = null;
+          }
           lastHealthyPlaybackAtRef.current = Date.now();
+          lastAdvanceAtRef.current = Date.now();
           clearStallWatchdog();
           clearHiddenPauseRecovery();
           if (!activeRef.current) return;
@@ -640,6 +715,8 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           const audio = e.currentTarget;
           const cur = audio.currentTime || 0;
           if (cur > 0) latestPosRef.current = cur;
+          lastObservedTimeRef.current = cur;
+          lastAdvanceAtRef.current = Date.now();
           if (
             consecutiveErrorsRef.current > 0 &&
             lastHealthyPlaybackAtRef.current > 0 &&
@@ -652,6 +729,11 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
         }}
         onPlay={() => {
           isSwitchingSrcRef.current = false;
+          if (switchGuardTimerRef.current) {
+            clearTimeout(switchGuardTimerRef.current);
+            switchGuardTimerRef.current = null;
+          }
+          lastAdvanceAtRef.current = Date.now();
           clearStallWatchdog();
           clearHiddenPauseRecovery();
           if (!activeRef.current) return;
@@ -665,7 +747,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
           // Guard against spurious OS pause events emitted during screen-lock / app switch on Android & iOS
           if (document.visibilityState === 'hidden' && intendedPlayingRef.current) {
             clearHiddenPauseRecovery();
-            for (const delay of [90, 380, 950]) {
+            for (const delay of [80, 320, 850, 1800, 3500]) {
               const timer = setTimeout(() => {
                 const audio = audioRef.current;
                 if (
@@ -675,6 +757,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
                   audio.paused &&
                   !audio.ended
                 ) {
+                  audio.muted = isMutedRef.current;
                   void audio.play().catch(() => {});
                 }
               }, delay);
@@ -692,7 +775,7 @@ export const NativeAudioPlayer = forwardRef<NativeAudioHandle, NativeAudioPlayer
               ) {
                 onStateChangeRef.current(false);
               }
-            }, 1300);
+            }, 9500);
             return;
           }
 

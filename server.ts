@@ -592,39 +592,55 @@ async function startServer() {
           Range: rangeStr,
           ...(info.extraHeaders || {}),
         };
-        return fetch(info.url, {
-          headers,
-          redirect: 'follow',
-          signal: controller.signal,
-        });
+        const timeoutCtrl = new AbortController();
+        const timeoutId = setTimeout(() => timeoutCtrl.abort(), 16000);
+        const onParentAbort = () => timeoutCtrl.abort();
+        controller.signal.addEventListener('abort', onParentAbort, { once: true });
+        try {
+          return await fetch(info.url, {
+            headers,
+            redirect: 'follow',
+            signal: timeoutCtrl.signal,
+          });
+        } finally {
+          clearTimeout(timeoutId);
+          controller.signal.removeEventListener('abort', onParentAbort);
+        }
+      };
+
+      const fetchChunkWithRetry = async (rangeStr: string): Promise<globalThis.Response> => {
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 3 && !controller.signal.aborted; attempt++) {
+          try {
+            const response = await fetchChunkWithRange(streamInfo!, rangeStr);
+            if (response.status !== 403 && response.status !== 410 && response.status < 500) {
+              return response;
+            }
+            if (attempt === 2) {
+              return response;
+            }
+            void response.body?.cancel().catch(() => {});
+          } catch (err: unknown) {
+            if (controller.signal.aborted) throw err;
+            lastErr = err;
+            if (attempt === 2) throw err;
+          }
+          invalidateAudioStreamCache(videoId);
+          const refreshed = await resolveAudioStreamUrl(videoId, authConfig, { media: mediaType });
+          if (refreshed && /^https?:\/\//i.test(refreshed.url)) {
+            streamInfo = refreshed;
+          } else if (lastErr && attempt >= 1) {
+            throw lastErr;
+          }
+        }
+        throw lastErr || new Error('Upstream chunk retry exhausted');
       };
 
       let upstream: globalThis.Response;
       try {
-        try {
-          upstream = await fetchChunkWithRange(streamInfo, rangePlan.upstreamRangeHeader);
-        } catch (firstErr: unknown) {
-          if ((firstErr as { name?: string })?.name === 'AbortError') throw firstErr;
-          invalidateAudioStreamCache(videoId);
-          const refreshed = await resolveAudioStreamUrl(videoId, authConfig, { media: mediaType });
-          if (refreshed && /^https?:\/\//i.test(refreshed.url)) {
-            streamInfo = refreshed;
-            upstream = await fetchChunkWithRange(refreshed, rangePlan.upstreamRangeHeader);
-          } else {
-            throw firstErr;
-          }
-        }
-        if (upstream.status === 403 || upstream.status === 410 || upstream.status >= 500) {
-          void upstream.body?.cancel().catch(() => {});
-          invalidateAudioStreamCache(videoId);
-          const refreshed = await resolveAudioStreamUrl(videoId, authConfig, { media: mediaType });
-          if (refreshed && /^https?:\/\//i.test(refreshed.url)) {
-            streamInfo = refreshed;
-            upstream = await fetchChunkWithRange(refreshed, rangePlan.upstreamRangeHeader);
-          }
-        }
+        upstream = await fetchChunkWithRetry(rangePlan.upstreamRangeHeader);
       } catch (fetchErr: unknown) {
-        if ((fetchErr as { name?: string })?.name === 'AbortError') return;
+        if (controller.signal.aborted || (fetchErr as { name?: string })?.name === 'AbortError') return;
         res.status(502).json({ error: 'Gagal menghubungi upstream audio YouTube' });
         return;
       }
@@ -748,15 +764,11 @@ async function startServer() {
         while (offset < knownTotalBytes && !controller.signal.aborted) {
           const nextEnd = Math.min(offset + STREAM_CHUNK_BYTES - 1, knownTotalBytes - 1);
           const nextRange = `bytes=${offset}-${nextEnd}`;
-          let nextRes = await fetchChunkWithRange(streamInfo!, nextRange);
-          if (nextRes.status === 403 || nextRes.status === 410) {
-            void nextRes.body?.cancel().catch(() => {});
-            invalidateAudioStreamCache(videoId);
-            const refreshed = await resolveAudioStreamUrl(videoId, authConfig, { media: mediaType });
-            if (refreshed && /^https?:\/\//i.test(refreshed.url)) {
-              streamInfo = refreshed;
-              nextRes = await fetchChunkWithRange(refreshed, nextRange);
-            }
+          let nextRes: globalThis.Response;
+          try {
+            nextRes = await fetchChunkWithRetry(nextRange);
+          } catch {
+            break;
           }
           if ((!nextRes.ok && nextRes.status !== 206) || !nextRes.body) {
             void nextRes.body?.cancel().catch(() => {});
@@ -764,6 +776,7 @@ async function startServer() {
           }
           const reader = nextRes.body.getReader();
           let chunkBytes = 0;
+          let readFailed = false;
           try {
             while (!controller.signal.aborted) {
               const { done, value } = await reader.read();
@@ -773,10 +786,12 @@ async function startServer() {
                 yield value;
               }
             }
+          } catch {
+            readFailed = true;
           } finally {
             reader.releaseLock();
           }
-          if (chunkBytes <= 0) break;
+          if (chunkBytes <= 0 && !readFailed) break;
           offset += chunkBytes;
         }
       }

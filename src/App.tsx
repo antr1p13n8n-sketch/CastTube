@@ -91,6 +91,7 @@ import {
   loadExtractorConfig,
   syncExtractorConfigToServer,
   ensureAutoYouTubeCookies,
+  tryClientDirectExtractor,
 } from './utils/extractorConfig';
 import { parseJsonSafely, buildHttpErrorMessage } from './utils/safeJson';
 import {
@@ -314,6 +315,7 @@ export default function App() {
   queueRef.current = queue;
   const [seekCommand, setSeekCommand] = useState<number | null>(null);
   const [audioStatusMap, setAudioStatusMap] = useState<Record<string, NativeAudioStatus>>({});
+  const [directAudioUrlMap, setDirectAudioUrlMap] = useState<Record<string, string>>({});
   const audioStatusMapRef = useRef(audioStatusMap);
   audioStatusMapRef.current = audioStatusMap;
   const nativeAudioRef = useRef<NativeAudioHandle | null>(null);
@@ -348,6 +350,7 @@ export default function App() {
     probedAudioIdsRef.current.add(videoId);
 
     let cancelled = false;
+    const probeController = new AbortController();
     const cachedCfg = loadExtractorConfig();
     const prepareAuth = cachedCfg.cookies
       ? Promise.resolve()
@@ -360,6 +363,7 @@ export default function App() {
         if (cancelled) return null;
         return fetch(`/api/youtube/audio-stream?videoId=${encodeURIComponent(videoId)}&check=1`, {
           cache: 'no-store',
+          signal: probeController.signal,
           headers: {
             Accept: 'application/json',
             ...buildExtractorHeaders(),
@@ -372,23 +376,50 @@ export default function App() {
         const { data } = await parseJsonSafely<{ available?: boolean; status?: string }>(res);
         return data || { available: false, status: 'unavailable' };
       })
-      .then((data) => {
+      .then(async (data) => {
         if (!data) {
           probedAudioIdsRef.current.delete(videoId);
           return;
         }
+        if (cancelled) {
+          probedAudioIdsRef.current.delete(videoId);
+          return;
+        }
+        if (data?.available) {
+          setAudioStatusMap((prev) => ({
+            ...prev,
+            [videoId]: 'available',
+          }));
+          return;
+        }
+
+        const latestCfg = loadExtractorConfig();
+        if (latestCfg.extractorUrl && data?.status !== 'live_stream') {
+          try {
+            const direct = await tryClientDirectExtractor(
+              videoId,
+              latestCfg.extractorUrl,
+              probeController.signal
+            );
+            if (!cancelled && direct?.url) {
+              setDirectAudioUrlMap((prev) => ({ ...prev, [videoId]: direct.url }));
+              setAudioStatusMap((prev) => ({ ...prev, [videoId]: 'available' }));
+              return;
+            }
+          } catch {
+            // ignore client-direct failure and use server status below
+          }
+        }
+
         if (!cancelled) {
-          const resolvedStatus: NativeAudioStatus = data?.available
-            ? 'available'
-            : data?.status === 'login_required' || data?.status === 'live_stream'
-            ? data.status
-            : 'unavailable';
+          const resolvedStatus: NativeAudioStatus =
+            data?.status === 'login_required' || data?.status === 'live_stream'
+              ? data.status
+              : 'unavailable';
           setAudioStatusMap((prev) => ({
             ...prev,
             [videoId]: resolvedStatus,
           }));
-        } else {
-          probedAudioIdsRef.current.delete(videoId);
         }
       })
       .catch(() => {
@@ -404,6 +435,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      probeController.abort();
     };
   }, [currentVideo?.id, activeTab, isPlaying, extractorVersion]);
 
@@ -416,6 +448,7 @@ export default function App() {
     probedAudioIdsRef.current.add(nextId);
 
     let cancelled = false;
+    const probeController = new AbortController();
     const cachedCfg = loadExtractorConfig();
     const prepareAuth = cachedCfg.cookies
       ? Promise.resolve()
@@ -428,6 +461,7 @@ export default function App() {
         if (cancelled) return null;
         return fetch(`/api/youtube/audio-stream?videoId=${encodeURIComponent(nextId)}&check=1`, {
           cache: 'no-store',
+          signal: probeController.signal,
           headers: {
             Accept: 'application/json',
             ...buildExtractorHeaders(),
@@ -440,16 +474,39 @@ export default function App() {
         const { data } = await parseJsonSafely<{ available?: boolean; status?: string }>(res);
         return data || { available: false, status: 'unavailable' };
       })
-      .then((data) => {
+      .then(async (data) => {
         if (cancelled || !data) {
           probedAudioIdsRef.current.delete(nextId);
           return;
         }
-        const resolvedStatus: NativeAudioStatus = data?.available
-          ? 'available'
-          : data?.status === 'login_required' || data?.status === 'live_stream'
-          ? data.status
-          : 'unavailable';
+        if (data?.available) {
+          setAudioStatusMap((prev) => ({
+            ...prev,
+            [nextId]: 'available',
+          }));
+          return;
+        }
+        const latestCfg = loadExtractorConfig();
+        if (latestCfg.extractorUrl && data?.status !== 'live_stream') {
+          try {
+            const direct = await tryClientDirectExtractor(
+              nextId,
+              latestCfg.extractorUrl,
+              probeController.signal
+            );
+            if (!cancelled && direct?.url) {
+              setDirectAudioUrlMap((prev) => ({ ...prev, [nextId]: direct.url }));
+              setAudioStatusMap((prev) => ({ ...prev, [nextId]: 'available' }));
+              return;
+            }
+          } catch {
+            // ignore client-direct failure
+          }
+        }
+        const resolvedStatus: NativeAudioStatus =
+          data?.status === 'login_required' || data?.status === 'live_stream'
+            ? data.status
+            : 'unavailable';
         setAudioStatusMap((prev) => ({
           ...prev,
           [nextId]: resolvedStatus,
@@ -461,6 +518,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      probeController.abort();
     };
   }, [queue[0]?.id, isPlaying, bgAudioSettings.enabled, extractorVersion]);
 
@@ -2626,8 +2684,7 @@ export default function App() {
         !playing &&
         typeof document !== 'undefined' &&
         document.visibilityState === 'hidden' &&
-        currentVideoRef.current &&
-        audioStatusMapRef.current[currentVideoRef.current.id] === 'checking'
+        isPlayingRef.current
       ) {
         return;
       }
@@ -2690,6 +2747,12 @@ export default function App() {
     (reason: 'login_required' | 'live_stream' | 'unavailable' = 'unavailable') => {
       const vidId = currentVideoIdRef.current;
       if (!vidId) return;
+      setDirectAudioUrlMap((prev) => {
+        if (!(vidId in prev)) return prev;
+        const next = { ...prev };
+        delete next[vidId];
+        return next;
+      });
       setAudioStatusMap((prev) => ({ ...prev, [vidId]: reason }));
       if (isPlayingRef.current) {
         const snap = getPlaybackClockSnapshot();
@@ -3881,6 +3944,7 @@ export default function App() {
             isPlaying &&
             !useNativeAudio
         )}
+        directStreamUrl={currentVideo ? directAudioUrlMap[currentVideo.id] || null : null}
         currentVideo={currentVideo}
         isPlaying={isPlaying}
         playbackRate={playbackRate}
